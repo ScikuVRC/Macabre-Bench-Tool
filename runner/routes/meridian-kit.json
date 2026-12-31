@@ -11,7 +11,7 @@
         "y": -282.0,
         "z": 2.0
       },
-      "settle_s": 6.0,
+      "settle_s": 2.0,
       "scene": {
         "invincible": true,
         "no_wanted": true,
@@ -29,7 +29,7 @@
         "y": 330.0,
         "z": 3.0
       },
-      "settle_s": 6.0,
+      "settle_s": 2.0,
       "scene": {
         "invincible": true,
         "no_wanted": true,
@@ -203,7 +203,7 @@
         "y": 472.7,
         "z": 2.65
       },
-      "settle_s": 10.0,
+      "settle_s": 3.0,
       "scene": {
         "invincible": true,
         "no_wanted": true,
@@ -637,7 +637,7 @@
         "y": 423.72,
         "z": 3.26
       },
-      "settle_s": 6.0,
+      "settle_s": 2.0,
       "scene": {
         "invincible": true,
         "no_wanted": true,
@@ -1196,7 +1196,7 @@
         "y": 420.2,
         "z": 1.45
       },
-      "settle_s": 10.0,
+      "settle_s": 3.0,
       "scene": {
         "invincible": true,
         "no_wanted": true,
@@ -1688,7 +1688,7 @@
         "y": 1647.88,
         "z": 5.01
       },
-      "settle_s": 10.0,
+      "settle_s": 3.0,
       "scene": {
         "invincible": true,
         "no_wanted": true,
@@ -2244,7 +2244,7 @@
         "y": 735.0,
         "z": 2.75
       },
-      "settle_s": 10.0,
+      "settle_s": 3.0,
       "scene": {
         "invincible": true,
         "no_wanted": true,
