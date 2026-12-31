@@ -849,5 +849,27 @@ class FullQueue(Folder):
         self.assertFalse([n for n in names if n.startswith(("data_", "mangohud_"))])
 
 
+class KitScriptHardening(unittest.TestCase):
+    def test_npi_lookup_stays_inside_kit_tools_without_reparse_points(self):
+        text = (KIT / "scripts" / "run_bench.ps1").read_text(encoding="utf-8")
+        start = text.index("function Find-NvidiaProfileInspector {")
+        end = text.index("function Invoke-NvidiaProfileImport {", start)
+        body = text[start:end]
+        self.assertIn("$global:BenchNvidiaInspector", body)
+        self.assertIn("ReparsePoint", body)
+        self.assertIn("$toolsPrefix", body)
+        self.assertIn("Queue[string]", body)
+        for forbidden in ("..\\..\\tools", "..\\..\\..\\tools", "BENCH_NPI_EXE", "Get-Command", "-Recurse"):
+            self.assertNotIn(forbidden, body)
+
+    def test_bench_validates_play_path_before_launch(self):
+        text = (KIT / "scripts" / "bench.ps1").read_text(encoding="utf-8")
+        check = "if ($Play -match '[\"\\r\\n\\0]' -or -not (Test-Path -LiteralPath $Play -PathType Leaf))"
+        launch = "$launcher = Start-BuildProcess (Get-WindowsPowerShell)"
+        self.assertIn(check, text)
+        self.assertIn(launch, text)
+        self.assertLess(text.index(check), text.index(launch))
+
+
 if __name__ == "__main__":
     unittest.main()
