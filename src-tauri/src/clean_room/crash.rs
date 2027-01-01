@@ -249,8 +249,50 @@ fn report(
     }
 }
 
-/// Extract a deduplicated one-line crash summary (error codes and module names, in first-appearance order)
-/// from log texts after stripping ANSI escapes and ignoring advisory hint lines.
+fn is_crash_line(line: &str) -> bool {
+    let upper = line.to_ascii_uppercase();
+    const NEEDLES: &[&str] = &[
+        "DXGI_ERROR_DEVICE_HUNG",
+        "DXGI_ERROR_DEVICE_REMOVED",
+        "DXGI_ERROR_DEVICE_RESET",
+        "DXGI_ERROR_DRIVER_INTERNAL_ERROR",
+        "VK_ERROR_DEVICE_LOST",
+        "VK_ERROR_OUT_OF_DEVICE_MEMORY",
+        "VK_ERROR_OUT_OF_HOST_MEMORY",
+        "0X887A0005",
+        "0X887A0006",
+        "0X887A0007",
+        "0XC0000005",
+        "0XC0000409",
+        "0XC00000FD",
+        "0XC000001D",
+        "0XE06D7363",
+        "OUT OF MEMORY",
+        "BAD_ALLOC",
+        "BAD ALLOC",
+        "E_OUTOFMEMORY",
+        "COMMIT LIMIT",
+        "DEVICE REMOVED",
+        "DEVICE HUNG",
+        "DEVICE RESET",
+        "ACCESS VIOLATION",
+        "UNHANDLED EXCEPTION",
+        "FATAL",
+        "CRASH",
+        "FAULTING MODULE",
+        "EXCEPTION CODE",
+        "HOST GPU FAILURE",
+        "PAGE FAULT",
+        "PIPELINE CREATION FAILED",
+        "STOP:",
+    ];
+    contains_any(&upper, NEEDLES) || (upper.contains("SHADER COMPIL") && upper.contains("FAIL"))
+}
+
+/// Extract a deduplicated one-line crash summary (error codes and module names) from genuine
+/// crash/fatal lines scanned backwards from the end of each log (preserving left-to-right token
+/// order within each line), after stripping ANSI escapes and ignoring advisory hint lines.
+/// Returns `None` if no crash/fatal line is present.
 pub(crate) fn extract_crash_summary(texts: &[&str]) -> Option<String> {
     use regex::Regex;
     use std::sync::OnceLock;
@@ -269,28 +311,28 @@ pub(crate) fn extract_crash_summary(texts: &[&str]) -> Option<String> {
     });
 
     let mut seen: Vec<String> = Vec::new();
-    for text in texts {
-        let filtered = fatal_records(text).join("\n");
-        let mut found: Vec<(usize, String)> = Vec::new();
-        for re in res.iter() {
-            for m in re.find_iter(&filtered) {
-                found.push((m.start(), m.as_str().to_string()));
+    'texts: for text in texts.iter().rev() {
+        for line in fatal_records(text).into_iter().rev().filter(|l| is_crash_line(l)) {
+            let mut found: Vec<(usize, String)> = Vec::new();
+            for re in res.iter() {
+                for m in re.find_iter(&line) {
+                    found.push((m.start(), m.as_str().to_string()));
+                }
             }
-        }
-        found.sort_by_key(|(pos, _)| *pos);
-        for (_, token) in found {
-            if !seen.iter().any(|t| t.eq_ignore_ascii_case(&token)) {
-                seen.push(token);
+            found.sort_by_key(|(pos, _)| *pos);
+            for (_, token) in found {
+                if !seen.iter().any(|t| t.eq_ignore_ascii_case(&token)) {
+                    seen.push(token);
+                    if seen.len() >= 12 {
+                        break 'texts;
+                    }
+                }
             }
-        }
-        if seen.len() >= 12 {
-            break;
         }
     }
     if seen.is_empty() {
         return None;
     }
-    seen.truncate(12);
     let mut summary = scrub_pii(&seen.join(", "));
     if summary.chars().count() > 500 {
         summary = summary.chars().take(500).collect();

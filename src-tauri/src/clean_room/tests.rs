@@ -694,16 +694,68 @@ readback #2: ok\n";
 secondary VK_ERROR_DEVICE_LOST inside game.exe and D3D12.DLL\n";
         assert_eq!(
             extract_crash_summary(&[log]).as_deref(),
-            Some("DXGI_ERROR_DEVICE_HUNG, 0x887A0006, d3d12.dll, VK_ERROR_DEVICE_LOST, game.exe")
+            Some("VK_ERROR_DEVICE_LOST, game.exe, D3D12.DLL, DXGI_ERROR_DEVICE_HUNG, 0x887A0006")
         );
 
-        let many: String = (0..20).map(|i| format!("mod{i}.dll ")).collect();
+        let many: String = format!(
+            "FATAL: {}",
+            (0..20).map(|i| format!("mod{i}.dll ")).collect::<String>()
+        );
         let capped = extract_crash_summary(&[&many]).unwrap();
         assert_eq!(capped.split(", ").count(), 12);
 
-        let huge = format!("{}0xDEADBEEF", format!("{}.dll ", "a".repeat(120)).repeat(6));
+        let huge = format!("FATAL: {}0xDEADBEEF", format!("{}.dll ", "a".repeat(120)).repeat(6));
         let clipped = extract_crash_summary(&[&huge]).unwrap();
         assert!(clipped.chars().count() <= 500);
+    }
+
+    #[test]
+    fn extract_crash_summary_ignores_startup_lines_and_captures_tail_crash() {
+        use crate::clean_room::crash::extract_crash_summary;
+        let startup_only = "\
+[0.1s] loaded winmm.dll at 0x142322ec\n\
+[0.2s] timer init complete (0x144e4e01)\n\
+[0.3s] loaded rpcrt4.dll for local IPC\n\
+[0.4s] loaded SDL3.dll input backend\n\
+[0.5s] mapped arena flags=0x80000000 size=0x20000000\n\
+[0.6s] loaded amdxc64.dll driver module\n\
+[0.7s] adapter probe returned 0x80070057\n\
+[0.8s] optional query DXGI_ERROR_INVALID_CALL ignored\n\
+[0.9s] shader cache base 0x21ab0000\n\
+[1.0s] descriptor pool base 0x2a646130\n\
+[1.1s] audio device opened at 48000 Hz\n\
+[1.2s] display mode 1920x1080@60\n\
+[1.3s] swapchain configured with 3 buffers\n\
+[1.4s] pipeline cache warmed in 140 ms\n\
+[1.5s] input polling active\n\
+[1.6s] loading route manifest\n\
+[1.7s] route manifest ready\n\
+[1.8s] frame pacing monitor active\n\
+[1.9s] warmup tick 1 complete\n\
+[2.0s] warmup tick 2 complete\n\
+[2.1s] warmup tick 3 complete\n\
+[2.2s] entering measured window\n";
+        assert_eq!(extract_crash_summary(&[startup_only]), None);
+
+        let with_crash = format!(
+            "{startup_only}\
+FATAL: DXGI_ERROR_DEVICE_HUNG (0x887A0006) in mothercore.exe\n\
+Faulting module: d3d12.dll\n"
+        );
+        let summary = extract_crash_summary(&[&with_crash]).expect("tail crash summary");
+        for expected in ["DXGI_ERROR_DEVICE_HUNG", "0x887A0006", "mothercore.exe", "d3d12.dll"] {
+            assert!(summary.contains(expected), "missing {expected} in {summary}");
+        }
+        for unexpected in [
+            "winmm.dll",
+            "rpcrt4.dll",
+            "SDL3.dll",
+            "amdxc64.dll",
+            "0x142322ec",
+            "DXGI_ERROR_INVALID_CALL",
+        ] {
+            assert!(!summary.contains(unexpected), "unexpected {unexpected} in {summary}");
+        }
     }
 }
 
