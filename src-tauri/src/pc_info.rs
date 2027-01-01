@@ -38,6 +38,8 @@ const PRESENTMON_RELATIVE: &str = "tools/PresentMon.exe";
 struct GpuInfo {
     name: String,
     driver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vram_mb: Option<u64>,
 }
 
 /// Same fields as the Activity Kit's `results\pc-info.json`.
@@ -143,7 +145,8 @@ fn spec_of(base: &Base) -> Value {
     if let Some(gpu) = base.gpus.first() {
         put("GPU Model", &gpu.name);
         let memory = nvidia_smi_lines(base.nvidia_smi.as_deref()).into_iter()
-            .find(|(name, _)| gpu_names_match(&gpu.name, name)).and_then(|(_, memory)| memory);
+            .find(|(name, _)| gpu_names_match(&gpu.name, name)).and_then(|(_, memory)| memory)
+            .or_else(|| gpu.vram_mb.filter(|&mb| mb > 0).map(|mb| mb as f64));
         if let Some(mb) = memory { spec.insert("GPU Memory (MB)".to_string(), mb.into()); }
     }
     if base.ram_gb > 0.0 { spec.insert("System Memory (GB)".to_string(), base.ram_gb.into()); }
@@ -166,8 +169,207 @@ mod linux;
 fn windows_probe() -> Base {
     let mut base = probe_wmi().unwrap_or_default();
     base.nvidia_smi = probe_nvidia_smi();
-    base.gpus = real_gpus_first(std::mem::take(&mut base.gpus), base.nvidia_smi.as_deref());
+    #[cfg(windows)]
+    let dxgi = probe_dxgi_gpus();
+    #[cfg(not(windows))]
+    let dxgi = Vec::new();
+    base.gpus = real_gpus_first(merge_dxgi_gpus(std::mem::take(&mut base.gpus), dxgi), base.nvidia_smi.as_deref());
     base
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn decode_utf16_z(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end]).trim().to_string()
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn merge_dxgi_gpus(mut wmi: Vec<GpuInfo>, dxgi: Vec<GpuInfo>) -> Vec<GpuInfo> {
+    if wmi.is_empty() {
+        return dxgi;
+    }
+    let mut matched = vec![false; dxgi.len()];
+    for gpu in &mut wmi {
+        if let Some((idx, src)) = dxgi.iter().enumerate().find(|(idx, d)| !matched[*idx] && gpu_names_match(&gpu.name, &d.name)) {
+            matched[idx] = true;
+            if gpu.vram_mb.is_none() {
+                gpu.vram_mb = src.vram_mb;
+            }
+            if gpu.driver.is_none() {
+                gpu.driver = src.driver.clone();
+            }
+        }
+    }
+    for (idx, src) in dxgi.into_iter().enumerate() {
+        if !matched[idx] {
+            wmi.push(src);
+        }
+    }
+    wmi
+}
+
+#[cfg(windows)]
+fn probe_dxgi_gpus() -> Vec<GpuInfo> {
+    use std::ffi::{c_void, CStr};
+
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0800;
+    const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+    const KEY_READ: u32 = 0x0002_0019;
+    const REG_SZ: u32 = 1;
+    const MB: u64 = 1024 * 1024;
+    let hkey_local_machine: *mut c_void = 0x8000_0002u32 as i32 as isize as *mut c_void;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const IID_IDXGI_FACTORY1: Guid = Guid {
+        data1: 0x770a_ae78,
+        data2: 0xf26f,
+        data3: 0x4dba,
+        data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+    };
+
+    #[repr(C)]
+    struct Luid {
+        low_part: u32,
+        high_part: i32,
+    }
+
+    #[repr(C)]
+    struct DxgiAdapterDesc1 {
+        description: [u16; 128],
+        vendor_id: u32,
+        device_id: u32,
+        sub_sys_id: u32,
+        revision: u32,
+        dedicated_video_memory: usize,
+        dedicated_system_memory: usize,
+        shared_system_memory: usize,
+        adapter_luid: Luid,
+        flags: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetProcAddress(library: *mut c_void, name: *const u8) -> *mut c_void;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(key: *mut c_void, subkey: *const u16, options: u32, sam_desired: u32, result: *mut *mut c_void) -> i32;
+        fn RegQueryValueExW(key: *mut c_void, value_name: *const u16, reserved: *mut u32, value_type: *mut u32, data: *mut u8, data_len: *mut u32) -> i32;
+        fn RegCloseKey(key: *mut c_void) -> i32;
+    }
+
+    unsafe fn find<F: Copy>(library: *mut c_void, name: &CStr) -> Option<F> {
+        let addr = GetProcAddress(library, name.as_ptr().cast());
+        (!addr.is_null()).then(|| std::mem::transmute_copy(&addr))
+    }
+
+    unsafe fn com_release(obj: *mut c_void) {
+        if obj.is_null() { return; }
+        let vtbl = *(obj as *const *const *const c_void);
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vtbl.add(2));
+        let _ = release(obj);
+    }
+
+    unsafe fn query_reg_sz(hkey: *mut c_void, name: &str) -> Option<String> {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut val_type = 0u32;
+        let mut byte_len = 0u32;
+        if RegQueryValueExW(hkey, wide.as_ptr(), std::ptr::null_mut(), &mut val_type, std::ptr::null_mut(), &mut byte_len) != 0
+            || val_type != REG_SZ
+            || byte_len < 2
+        {
+            return None;
+        }
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+        if RegQueryValueExW(hkey, wide.as_ptr(), std::ptr::null_mut(), &mut val_type, buf.as_mut_ptr().cast(), &mut byte_len) != 0
+            || val_type != REG_SZ
+        {
+            return None;
+        }
+        Some(decode_utf16_z(&buf))
+    }
+
+    unsafe fn lookup_driver_version(hklm: *mut c_void, vendor_id: u32, device_id: u32) -> Option<String> {
+        let needle = format!("ven_{vendor_id:04x}&dev_{device_id:04x}");
+        for idx in 0..16u32 {
+            let subkey: Vec<u16> = format!(
+                "SYSTEM\\CurrentControlSet\\Control\\Class\\{{4d36e968-e325-11ce-bfc1-08002be10318}}\\{idx:04}\0"
+            ).encode_utf16().collect();
+            let mut hkey: *mut c_void = std::ptr::null_mut();
+            if RegOpenKeyExW(hklm, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 || hkey.is_null() {
+                continue;
+            }
+            let matched = query_reg_sz(hkey, "MatchingDeviceId")
+                .is_some_and(|m| m.to_ascii_lowercase().contains(&needle));
+            let version = if matched {
+                query_reg_sz(hkey, "DriverVersion").filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            RegCloseKey(hkey);
+            if version.is_some() {
+                return version;
+            }
+        }
+        None
+    }
+
+    let name: Vec<u16> = "dxgi.dll\0".encode_utf16().collect();
+    // SAFETY: DXGI vtable slots (2 Release, 10 GetDesc1, 12 EnumAdapters1) and Win32 Registry APIs match Windows SDK headers.
+    unsafe {
+        let library = LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if library.is_null() { return Vec::new(); }
+        let Some(create): Option<unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> i32> = find(library, c"CreateDXGIFactory1") else {
+            return Vec::new();
+        };
+        let mut factory: *mut c_void = std::ptr::null_mut();
+        if create(&IID_IDXGI_FACTORY1, &mut factory) < 0 || factory.is_null() {
+            return Vec::new();
+        }
+        let f_vtbl = *(factory as *const *const *const c_void);
+        let enum_adapters1: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 = std::mem::transmute(*f_vtbl.add(12));
+        let mut out = Vec::new();
+        let mut idx = 0u32;
+        loop {
+            let mut adapter: *mut c_void = std::ptr::null_mut();
+            if enum_adapters1(factory, idx, &mut adapter) < 0 || adapter.is_null() {
+                break;
+            }
+            let a_vtbl = *(adapter as *const *const *const c_void);
+            let get_desc1: unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32 = std::mem::transmute(*a_vtbl.add(10));
+            let mut desc: DxgiAdapterDesc1 = std::mem::zeroed();
+            if get_desc1(adapter, &mut desc) >= 0 {
+                let is_software = (desc.flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 || desc.vendor_id == 0x1414;
+                let gpu_name = decode_utf16_z(&desc.description);
+                if !is_software && !gpu_name.is_empty() {
+                    let driver = if desc.vendor_id != 0 || desc.device_id != 0 {
+                        lookup_driver_version(hkey_local_machine, desc.vendor_id, desc.device_id)
+                    } else {
+                        None
+                    };
+                    let vram = (desc.dedicated_video_memory as u64) / MB;
+                    out.push(GpuInfo {
+                        name: gpu_name,
+                        driver,
+                        vram_mb: (vram > 0).then_some(vram),
+                    });
+                }
+            }
+            com_release(adapter);
+            idx += 1;
+        }
+        com_release(factory);
+        out
+    }
 }
 
 /// Whoever reads the file may take the first adapter for the graphics card, and Windows can list the display driver of a
@@ -238,7 +440,7 @@ fn parse_gpu(value: &Value) -> Option<GpuInfo> {
         .map(str::trim)
         .filter(|driver| !driver.is_empty())
         .map(str::to_string);
-    Some(GpuInfo { name, driver })
+    Some(GpuInfo { name, driver, vram_mb: None })
 }
 
 fn parse_gpus(value: Option<&Value>) -> Vec<GpuInfo> {
@@ -412,18 +614,39 @@ mod tests {
 
     #[test]
     fn the_page_gets_this_pc_without_any_result() {
-        let mut base = Base { cpu: "CPU".into(), gpus: vec![GpuInfo { name: "NVIDIA GeForce RTX 5070".into(), driver: None }],
+        let mut base = Base { cpu: "CPU".into(), gpus: vec![GpuInfo { name: "NVIDIA GeForce RTX 5070".into(), driver: None, vram_mb: None }],
             nvidia_smi: Some("NVIDIA GeForce RTX 5070, 12227 MiB, 617.70".into()), ram_gb: 31.6, windows: "Windows 11".into(), ..Base::default() };
         assert_eq!(spec_of(&base), json!({"CPU Model": "CPU", "GPU Model": "NVIDIA GeForce RTX 5070", "GPU Memory (MB)": 12227.0,
             "System Memory (GB)": 31.6, "OS Name": "Windows 11"}));
         base.gpus[0].name = "AMD Radeon RX 7900 XTX".into();
         assert_eq!(spec_of(&base).get("GPU Memory (MB)"), None, "another card's memory");
+        base.gpus[0] = GpuInfo { name: "AMD Radeon RX 9070 XT".into(), driver: Some("32.0.13031".into()), vram_mb: Some(16304) };
+        base.nvidia_smi = None;
+        assert_eq!(spec_of(&base).get("GPU Memory (MB)"), Some(&json!(16304.0)));
         assert_eq!(spec_of(&Base::default()), json!({}));
     }
 
     #[test]
+    fn dxgi_merge_and_utf16_decoding_enrich_non_nvidia_gpus() {
+        let utf16: Vec<u16> = "AMD Radeon RX 9070 XT  \0junk".encode_utf16().collect();
+        assert_eq!(decode_utf16_z(&utf16), "AMD Radeon RX 9070 XT");
+
+        let wmi = vec![GpuInfo { name: "AMD Radeon RX 9070 XT".into(), driver: None, vram_mb: None }];
+        let dxgi = vec![
+            GpuInfo { name: "AMD Radeon RX 9070 XT".into(), driver: Some("32.0.13031".into()), vram_mb: Some(16304) },
+            GpuInfo { name: "Intel Arc B580".into(), driver: Some("32.0.101".into()), vram_mb: Some(12288) },
+        ];
+        let merged = merge_dxgi_gpus(wmi, dxgi.clone());
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].vram_mb, Some(16304));
+        assert_eq!(merged[0].driver.as_deref(), Some("32.0.13031"));
+        assert_eq!(merged[1].name, "Intel Arc B580");
+        assert_eq!(merge_dxgi_gpus(Vec::new(), dxgi.clone()), dxgi);
+    }
+
+    #[test]
     fn the_real_card_is_the_first_one() {
-        let order = |names: &[&str], smi: Option<&str>| real_gpus_first(names.iter().map(|name| GpuInfo { name: name.to_string(), driver: None }).collect(), smi)
+        let order = |names: &[&str], smi: Option<&str>| real_gpus_first(names.iter().map(|name| GpuInfo { name: name.to_string(), driver: None, vram_mb: None }).collect(), smi)
             .into_iter().map(|gpu| gpu.name).collect::<Vec<_>>();
         let card = "NVIDIA GeForce RTX 5070";
         assert_eq!(order(&["JZFSDisplayDriver Device", card], Some("NVIDIA GeForce RTX 5070, 12227 MiB, 617.70")), [card]);
@@ -479,7 +702,7 @@ mod tests {
             cpu: "CPU".to_string(),
             cores: 8,
             threads: 16,
-            gpus: vec![GpuInfo { name: "GPU".to_string(), driver: Some("1.2".to_string()) }],
+            gpus: vec![GpuInfo { name: "GPU".to_string(), driver: Some("1.2".to_string()), vram_mb: None }],
             nvidia_smi: Some("GPU, 8192 MiB, 1.2".to_string()),
             ram_gb: 32.0,
             ram_speed_mhz: Some(6000),

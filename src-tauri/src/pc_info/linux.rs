@@ -55,6 +55,7 @@ fn inventory(cpuinfo: &str, meminfo: &str, release: &str, pci: &str, smi: Option
             Some(GpuInfo {
                 name: name.into(),
                 driver: fields.next().map(str::to_owned),
+                vram_mb: None,
             })
         })
         .collect();
@@ -72,6 +73,7 @@ fn inventory(cpuinfo: &str, meminfo: &str, release: &str, pci: &str, smi: Option
                 gpus.push(GpuInfo {
                     name: name.into(),
                     driver: None,
+                    vram_mb: None,
                 });
             }
         }
