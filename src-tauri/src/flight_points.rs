@@ -51,6 +51,12 @@ pub(crate) struct Frame<'a> {
     pub(crate) ms: f64,
     /// Time in ms that the GPU worked on it. None when it was not measured.
     pub(crate) gpu_busy: Option<f64>,
+    /// PresentMon `PresentMode`, when present and not `NA`.
+    pub(crate) present_mode: Option<&'a str>,
+    /// PresentMon `MsBetweenDisplayChange`, when positive and finite.
+    pub(crate) display_change_ms: Option<f64>,
+    /// PresentMon `TimeInMs`, when non-negative and finite.
+    pub(crate) time_in_ms: Option<f64>,
 }
 
 /// One zone of one round.
@@ -170,15 +176,28 @@ pub(crate) fn parse_frames(text: &str) -> Option<Frames<'_>> {
     let header = lines.next()?;
     let names: Vec<&str> = header.split(',').map(str::trim).collect();
     let column = |name: &str| names.iter().position(|known| *known == name);
+    let column_ci = |name: &str| names.iter().position(|known| known.eq_ignore_ascii_case(name));
     let (start, ms, chain) = (column("CPUStartQPC")?, column(FRAME_COLUMN)?, column("SwapChainAddress")?);
     let (program, pid) = (column("Application")?, column("ProcessID")?);
     let gpu = column("MsGPUBusy");
+    let present_mode_col = column_ci("PresentMode");
+    let display_change_col = column_ci("MsBetweenDisplayChange");
+    let time_in_ms_col = column_ci("TimeInMs");
     let rows = lines.filter_map(|line| {
         let cells: Vec<&str> = line.split(',').map(str::trim).collect();
         if cells.len() != names.len() { return None; }
         let ms = cells[ms].parse::<f64>().ok().filter(|ms| ms.is_finite() && *ms > 0.0)?;
         let gpu_busy = gpu.and_then(|at| cells[at].parse::<f64>().ok()).filter(|ms| ms.is_finite() && *ms >= 0.0);
-        Some(Frame { line, chain: cells[chain], program: cells[program], pid: cells[pid], start: cells[start].parse().ok()?, ms, gpu_busy })
+        let present_mode = present_mode_col
+            .and_then(|at| cells.get(at).copied())
+            .filter(|val| !val.is_empty() && !val.eq_ignore_ascii_case("NA"));
+        let display_change_ms = display_change_col
+            .and_then(|at| cells[at].parse::<f64>().ok())
+            .filter(|val| val.is_finite() && *val > 0.0);
+        let time_in_ms = time_in_ms_col
+            .and_then(|at| cells[at].parse::<f64>().ok())
+            .filter(|val| val.is_finite() && *val >= 0.0);
+        Some(Frame { line, chain: cells[chain], program: cells[program], pid: cells[pid], start: cells[start].parse().ok()?, ms, gpu_busy, present_mode, display_change_ms, time_in_ms })
     }).collect();
     Some(Frames { header, rows })
 }
@@ -665,5 +684,26 @@ mod tests {
         assert_eq!((&stats["median_ms"], &stats["p90_ms"], &stats["longest_ms"], &stats["over100_ms"], &stats["frametime_avg_fps"]), (&json!(30.0), &json!(40.0), &json!(110.0), &json!(1), &json!(23.8)));
         assert_eq!(frame_stats(&[10.0]), json!({"frame_time_source": "none: no frames in the log"}));
         assert_eq!(utc(1_798_228_727_999), "2026-12-25T19:58:47");
+    }
+
+    #[test]
+    fn parse_frames_reads_optional_presentmon_mode_display_change_and_time() {
+        let csv = "\
+Application,ProcessID,SwapChainAddress,PresentMode,TimeInMs,MsBetweenPresents,MsBetweenDisplayChange,CPUStartQPC
+demo.exe,42,0xA,Hardware: Independent Flip,10.5,16.6,16.7,1000
+demo.exe,42,0xA,NA,27.1,16.6,NA,1017
+demo.exe,42,0xA,Composed: Flip,,16.6,0.0,1034
+";
+        let parsed = parse_frames(csv).expect("valid csv");
+        assert_eq!(parsed.rows.len(), 3);
+        assert_eq!(parsed.rows[0].present_mode, Some("Hardware: Independent Flip"));
+        assert_eq!(parsed.rows[0].display_change_ms, Some(16.7));
+        assert_eq!(parsed.rows[0].time_in_ms, Some(10.5));
+        assert_eq!(parsed.rows[1].present_mode, None);
+        assert_eq!(parsed.rows[1].display_change_ms, None);
+        assert_eq!(parsed.rows[1].time_in_ms, Some(27.1));
+        assert_eq!(parsed.rows[2].present_mode, Some("Composed: Flip"));
+        assert_eq!(parsed.rows[2].display_change_ms, None);
+        assert_eq!(parsed.rows[2].time_in_ms, None);
     }
 }
