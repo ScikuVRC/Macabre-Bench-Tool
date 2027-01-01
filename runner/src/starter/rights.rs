@@ -22,11 +22,11 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertStringSidToSidW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    ACL, CreateRestrictedToken, GetSecurityDescriptorDacl, GetTokenInformation, LUA_TOKEN, PSID,
-    SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
-    TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_OWNER,
-    TOKEN_QUERY, TOKEN_USER, TokenDefaultDacl, TokenElevation, TokenIntegrityLevel, TokenOwner,
-    TokenUser,
+    ACL, CreateRestrictedToken, GetLengthSid, GetSecurityDescriptorDacl, GetTokenInformation,
+    LUA_TOKEN, PSID, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SetTokenInformation,
+    TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE,
+    TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_QUERY,
+    TOKEN_USER, TokenDefaultDacl, TokenElevation, TokenIntegrityLevel, TokenOwner, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
@@ -80,9 +80,32 @@ struct Local(*mut c_void);
 
 impl Drop for Local {
     fn drop(&mut self) {
-        // SAFETY: from a function that says to free it so.
-        unsafe { LocalFree(self.0) };
+        if !self.0.is_null() {
+            // SAFETY: from a function that says to free it so.
+            unsafe { LocalFree(self.0) };
+        }
     }
+}
+
+fn query_token_info(
+    token: HANDLE,
+    class: TOKEN_INFORMATION_CLASS,
+    what: &str,
+) -> Result<Vec<usize>, String> {
+    let mut len: u32 = 0;
+    // SAFETY: first call queries the required buffer size.
+    unsafe { GetTokenInformation(token, class, null_mut(), 0, &mut len) };
+    if len == 0 {
+        return Err(last_error(what));
+    }
+    let mut buf = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
+    let byte_len = (buf.len() * size_of::<usize>()) as u32;
+    // SAFETY: buf is pointer-aligned and at least `len` bytes.
+    if unsafe { GetTokenInformation(token, class, buf.as_mut_ptr().cast(), byte_len, &mut len) } == 0
+    {
+        return Err(last_error(what));
+    }
+    Ok(buf)
 }
 
 /// Our own token without the administrator rights.
@@ -113,19 +136,18 @@ fn reduced_token() -> Result<OwnedHandle, String> {
             Ok(())
         };
 
-        let mut user = [0u64; 16];
-        let size = size_of_val(&user) as u32;
-        let to = user.as_mut_ptr().cast();
-        if GetTokenInformation(token.as_raw_handle(), TokenUser, to, size, &mut 0) == 0 {
-            return Err(last_error("reading our own account"));
+        let user_buf =
+            query_token_info(token.as_raw_handle(), TokenUser, "reading our own account")?;
+        let user: PSID = (*user_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        if user.is_null() {
+            return Err("our own account SID was null".into());
         }
-        let user: PSID = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
         // What the build makes belongs to the user and not to the
         // administrators, and it can open its own objects again.
         let owner = TOKEN_OWNER { Owner: user };
         set(TokenOwner, (&raw const owner).cast(), size_of::<TOKEN_OWNER>())?;
         let mut text = null_mut();
-        if ConvertSidToStringSidW(user, &mut text) == 0 {
+        if ConvertSidToStringSidW(user, &mut text) == 0 || text.is_null() {
             return Err(last_error("reading our own account"));
         }
         let _text = Local(text.cast());
@@ -139,13 +161,16 @@ fn reduced_token() -> Result<OwnedHandle, String> {
             &mut described,
             null_mut(),
         );
-        if made == 0 {
+        if made == 0 || described.is_null() {
             return Err(last_error("setting the rights of the build"));
         }
         let _described = Local(described);
         let (mut present, mut default) = (0, 0);
         let mut acl: *mut ACL = null_mut();
-        if GetSecurityDescriptorDacl(described, &mut present, &mut acl, &mut default) == 0 {
+        if GetSecurityDescriptorDacl(described, &mut present, &mut acl, &mut default) == 0
+            || present == 0
+            || acl.is_null()
+        {
             return Err(last_error("setting the rights of the build"));
         }
         let default_acl = TOKEN_DEFAULT_DACL { DefaultDacl: acl };
@@ -153,15 +178,27 @@ fn reduced_token() -> Result<OwnedHandle, String> {
         set(TokenDefaultDacl, (&raw const default_acl).cast(), size)?;
 
         let mut level: PSID = null_mut();
-        if ConvertStringSidToSidW(wide(MEDIUM).as_ptr(), &mut level) == 0 {
+        if ConvertStringSidToSidW(wide(MEDIUM).as_ptr(), &mut level) == 0 || level.is_null() {
             return Err(last_error("setting the rights of the build"));
         }
-        let _level = Local(level);
+        let level_guard = Local(level);
+        let sid_len = GetLengthSid(level) as usize;
+        if sid_len == 0 {
+            return Err("Medium integrity SID had zero length".into());
+        }
+        // Keep TOKEN_MANDATORY_LABEL and its SID bytes contiguous in one pointer-aligned buffer.
+        let header_size = size_of::<TOKEN_MANDATORY_LABEL>();
+        let total = header_size + sid_len;
+        let mut buf = vec![0usize; total.div_ceil(size_of::<usize>())];
+        let base_ptr = buf.as_mut_ptr().cast::<u8>();
+        let inline_sid = base_ptr.add(header_size);
+        std::ptr::copy_nonoverlapping(level.cast::<u8>(), inline_sid, sid_len);
         let label = TOKEN_MANDATORY_LABEL {
-            Label: SID_AND_ATTRIBUTES { Sid: level, Attributes: SE_GROUP_INTEGRITY },
+            Label: SID_AND_ATTRIBUTES { Sid: inline_sid.cast(), Attributes: SE_GROUP_INTEGRITY },
         };
-        let size = size_of::<TOKEN_MANDATORY_LABEL>();
-        set(TokenIntegrityLevel, (&raw const label).cast(), size)?;
+        std::ptr::write(base_ptr.cast::<TOKEN_MANDATORY_LABEL>(), label);
+        drop(level_guard);
+        set(TokenIntegrityLevel, base_ptr.cast(), total)?;
         Ok(token)
     }
 }
@@ -282,11 +319,19 @@ fn quoted(line: &mut Vec<u16>, argument: &OsStr) {
 
 /// Our own environment with the changes, as Windows takes it: sorted, and
 /// upper and lower case are the same name.
-fn environment(changes: &[(String, Option<String>)]) -> Vec<u16> {
+fn environment(changes: &[(String, Option<String>)]) -> Result<Vec<u16>, String> {
     let key = |name: &OsStr| name.to_string_lossy().to_uppercase();
     let mut all: BTreeMap<String, (OsString, OsString)> =
         std::env::vars_os().map(|(name, value)| (key(&name), (name, value))).collect();
     for (name, value) in changes {
+        if name.contains('\0') {
+            return Err("an environment variable name has a zero in it".into());
+        }
+        if let Some(value) = value
+            && value.contains('\0')
+        {
+            return Err(format!("environment variable '{name}' has a zero in it"));
+        }
         let name = OsString::from(name);
         match value {
             Some(value) => all.insert(key(&name), (name, value.into())),
@@ -299,7 +344,7 @@ fn environment(changes: &[(String, Option<String>)]) -> Vec<u16> {
         block.push(0);
     }
     block.extend([0, 0]);
-    block
+    Ok(block)
 }
 
 /// Says which handles a new program gets. Without it the program gets all that can be handed on, and the pipes
@@ -317,6 +362,9 @@ impl<'a> HandleList<'a> {
         // SAFETY: the first call only tells the size. The list points to `handles`, which outlives it.
         unsafe {
             InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size);
+            if size == 0 {
+                return Err(said());
+            }
             let mut memory = vec![0usize; size.div_ceil(size_of::<usize>())];
             if InitializeProcThreadAttributeList(memory.as_mut_ptr().cast(), 1, 0, &mut size) == 0 {
                 return Err(said());
@@ -368,7 +416,7 @@ pub fn start_reduced(
         return Err("an argument has a zero in it".into());
     }
     let path = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
-    let (exe, folder, block) = (path(&exe), path(&folder), environment(env));
+    let (exe, folder, block) = (path(&exe), path(&folder), environment(env)?);
     let files = [&input, output, errors].map(|file| file.as_raw_handle());
     let mut given = files.to_vec();
     given.sort_unstable();
@@ -593,6 +641,13 @@ mod tests {
         let file = std::fs::File::open("NUL").unwrap();
         let folder = std::env::temp_dir();
         assert!(start_reduced(&system("no-such.exe"), &[], &[], &folder, &file, &file).is_err());
+    }
+
+    #[test]
+    fn environment_rejects_embedded_nuls() {
+        assert!(environment(&[("BAD\0NAME".into(), Some("v".into()))]).is_err());
+        assert!(environment(&[("OK".into(), Some("bad\0val".into()))]).is_err());
+        assert!(environment(&[("OK".into(), Some("good".into()))]).is_ok());
     }
 
     /// `net session` is only a fair question if the answer depends on the rights.
