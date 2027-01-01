@@ -472,16 +472,16 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
                 Err(_) => { unread.push(name); continue; }
             };
             if has_extension(&file, &CLEANED) {
-                let text = String::from_utf8_lossy(&body);
+                let text = crate::issue_report::decode_text_bytes(&body);
                 // The same text gives the same clean text, whichever file it is from. Each is taken once.
-                let clean = match cleaned.iter().position(|(raw, _)| *raw == text.as_ref()) {
+                let clean = match cleaned.iter().position(|(raw, _)| *raw == text.as_str()) {
                     Some(at) => cleaned.swap_remove(at).1,
                     None => crate::issue_report::clean_copy(&text),
                 };
                 add(&name, clean.as_bytes())?;
                 if name == "measured/run/game-stdout.txt" { measured_game_stdout = Some(clean); }
             } else {
-                add(&name, String::from_utf8_lossy(&body).as_bytes())?;
+                add(&name, crate::issue_report::decode_text_bytes(&body).as_bytes())?;
             }
         }
         if let (false, Some(stdout)) = (has_measured_victory_log, &measured_game_stdout) {
@@ -517,7 +517,14 @@ fn allowed_file(name: &str) -> bool {
 /// A table without what names the user: a program or a window in it can. A row that is cut short, as the last one of a
 /// flight that was stopped can be, stays as it is.
 fn private_csv(body: &[u8]) -> io::Result<Vec<u8>> {
-    let mut reader = csv::ReaderBuilder::new().has_headers(false).flexible(true).from_reader(body);
+    let decoded;
+    let input = if crate::issue_report::is_utf16_bytes(body) {
+        decoded = crate::issue_report::decode_text_bytes(body);
+        decoded.as_bytes()
+    } else {
+        body
+    };
+    let mut reader = csv::ReaderBuilder::new().has_headers(false).flexible(true).from_reader(input);
     let mut writer = csv::WriterBuilder::new().flexible(true).from_writer(Vec::new());
     let mut private_columns = Vec::new();
     // The same few names stand in each of some hundred thousand rows.
@@ -560,6 +567,52 @@ fn private_csv_and_prefix_exclusion() {
     let clean = private_csv(b"label,time\n\"/home/someone/file, test\",1.020\n").unwrap();
     assert_eq!(String::from_utf8(clean).unwrap(), "label,time\n\"/home/<user>/file, test\",1.020\n");
     assert_eq!(private_csv(b"app,ms,mode\r\ngame.exe,1.0,x\r\ngame.ex").unwrap(), b"app,ms,mode\ngame.exe,1.0,x\ngame.ex\n", "a row cut short");
+}
+
+#[test]
+fn utf16_logs_and_csvs_are_decoded_and_scrubbed() {
+    use std::io::Read as _;
+
+    let encode_utf16 = |text: &str, be: bool, bom: bool| -> Vec<u8> {
+        let mut out = Vec::new();
+        if bom {
+            out.extend_from_slice(if be { b"\xfe\xff" } else { b"\xff\xfe" });
+        }
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&if be { unit.to_be_bytes() } else { unit.to_le_bytes() });
+        }
+        out
+    };
+
+    let csv_src = "User Name,path,ms\nbob,C:\\Users\\bob\\game.exe,1.5\n";
+    let expected_csv = "User Name,path,ms\n<private>,C:\\Users\\<user>\\game.exe,1.5\n";
+    for (be, bom) in [(false, true), (false, false), (true, true), (true, false)] {
+        let raw = encode_utf16(csv_src, be, bom);
+        let cleaned = private_csv(&raw).unwrap();
+        assert_eq!(String::from_utf8(cleaned).unwrap(), expected_csv, "be={be} bom={bom}");
+    }
+
+    let dir = crate::build_repairs::ScratchFolder::new("flightziputf16").unwrap();
+    let flight = dir.0.join("20261226T010203Z-demo-series-s");
+    let run = flight.join("measured").join("run");
+    fs::create_dir_all(&run).unwrap();
+    fs::write(flight.join("freecam.json"), r#"{"status":"failed"}"#).unwrap();
+    fs::write(run.join("victory.log"), encode_utf16("loading C:\\Users\\bob\\build\\x.dll\n", false, true)).unwrap();
+    fs::write(run.join("game-stderr.txt"), encode_utf16("hostname=DESKTOP-XYZ\n", true, true)).unwrap();
+    fs::write(run.join("presents.csv"), encode_utf16(csv_src, false, false)).unwrap();
+
+    let metadata = Metadata { build_info: json!({"name": "demo"}), pc_info: json!({}) };
+    let (zip, unread) = write_with(&flight, &metadata).unwrap();
+    assert!(unread.is_empty(), "{unread:?}");
+    let mut archive = zip::ZipArchive::new(File::open(&zip).unwrap()).unwrap();
+    let mut read = |name: &str| {
+        let mut text = String::new();
+        archive.by_name(name).unwrap().read_to_string(&mut text).unwrap();
+        text
+    };
+    assert_eq!(read("measured/run/victory.log"), "loading C:\\Users\\<user>\\build\\x.dll\n");
+    assert_eq!(read("measured/run/game-stderr.txt"), "hostname=<user>\n");
+    assert_eq!(read("measured/run/presents.csv"), expected_csv);
 }
 
 #[test]

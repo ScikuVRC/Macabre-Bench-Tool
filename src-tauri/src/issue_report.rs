@@ -81,6 +81,142 @@ impl Failure {
 
 fn regex(pattern: &str) -> Regex { Regex::new(pattern).expect("fixed pattern") }
 
+fn utf16_layout(raw: &[u8]) -> Option<(bool, usize)> {
+    if raw.starts_with(b"\xff\xfe") {
+        return Some((false, 2));
+    }
+    if raw.starts_with(b"\xfe\xff") {
+        return Some((true, 2));
+    }
+    if raw.len() >= 4 {
+        let sample = &raw[..raw.len().min(256)];
+        let even_nuls = (0..sample.len()).step_by(2).filter(|&i| sample[i] == 0).count();
+        let odd_nuls = (1..sample.len()).step_by(2).filter(|&i| sample[i] == 0).count();
+        if odd_nuls > sample.len() / 6 && even_nuls == 0 {
+            return Some((false, 0));
+        }
+        if even_nuls > sample.len() / 6 && odd_nuls == 0 {
+            return Some((true, 0));
+        }
+    }
+    None
+}
+
+pub(crate) fn is_utf16_bytes(raw: &[u8]) -> bool {
+    utf16_layout(raw).is_some()
+}
+
+/// Decodes UTF-8 (stripping an optional UTF-8 BOM) or UTF-16LE/BE text bytes
+/// (with BOM or via alternating-NUL detection on the first 256 bytes).
+/// Adapted from DatUub's activity-workbench `scrub.rs` (GPL-3.0-or-later).
+pub(crate) fn decode_text_bytes(raw: &[u8]) -> String {
+    // Windows PowerShell writes UTF-8 JSON and CSV with this marker.
+    let raw = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw);
+    if let Some((be, offset)) = utf16_layout(raw) {
+        let units: Vec<u16> = raw[offset..]
+            .chunks_exact(2)
+            .map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) })
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(raw).into_owned()
+}
+
+fn is_base64_line(line: &str) -> bool {
+    let t = line.trim();
+    !t.is_empty()
+        && t.len() >= 4
+        && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+}
+
+/// Redacts both terminated and truncated/unterminated PEM private-key blocks.
+fn scrub_pem_blocks(text: &str) -> String {
+    static PEM_BEGIN: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"));
+    static PEM_END: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)-----END [A-Z0-9 ]*PRIVATE KEY-----"));
+    let mut out = String::with_capacity(text.len());
+    let mut consumed = 0usize;
+    let mut search_from = 0usize;
+    while let Some(begin) = PEM_BEGIN.find(&text[search_from..]) {
+        let begin_start = search_from + begin.start();
+        let header_end = search_from + begin.end();
+        out.push_str(&text[consumed..begin_start]);
+        out.push_str("<secret>");
+        let block_end = match PEM_END.find(&text[header_end..]) {
+            Some(end) if end.start() <= 8192 => header_end + end.end(),
+            _ => {
+                // Unterminated: consume the rest of the header line (when it
+                // is base64) plus following base64 body lines.
+                let mut idx = header_end;
+                let mut first_line = true;
+                while idx < text.len() {
+                    let rest = &text[idx..];
+                    let line_len = rest.find('\n').map_or(rest.len(), |p| p + 1);
+                    let line = &rest[..line_len];
+                    let check = if first_line { line.trim_end_matches(['\r', '\n']) } else { line };
+                    first_line = false;
+                    if check.trim().is_empty() || is_base64_line(check) {
+                        idx += line_len;
+                        if line_len == 0 {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                idx
+            }
+        };
+        consumed = block_end;
+        search_from = block_end;
+        if search_from >= text.len() {
+            break;
+        }
+    }
+    out.push_str(&text[consumed.min(text.len())..]);
+    out
+}
+
+/// Redacts `Authorization: Bearer/Basic/Bot/Token ...`, standalone `Bearer`/`Basic`,
+/// and standalone `Bot`/`Token` values that contain non-letter token characters
+/// (so prose like `token received` stays untouched).
+fn scrub_auth_headers(text: &str) -> String {
+    static AUTH: LazyLock<Regex> = LazyLock::new(|| regex(
+        r#"(?i)\b((?:authorization["']?\s*[:=]\s*["']?)?(bearer|basic|bot|token))(?:\s+|%20)([A-Za-z0-9+/_.~=-]{6,})"#));
+    AUTH.replace_all(text, |caps: &Captures| {
+        let prefix = &caps[1];
+        let scheme = &caps[2];
+        let value = &caps[3];
+        let has_auth_header = prefix.len() > scheme.len();
+        let is_bearer_or_basic = scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic");
+        let looks_like_token = value.bytes().any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'_' | b'~' | b'=' | b'-'));
+        if has_auth_header || (is_bearer_or_basic && value.len() >= 8) || looks_like_token {
+            format!("{prefix} <secret>")
+        } else {
+            caps[0].to_string()
+        }
+    }).into_owned()
+}
+
+/// Redacts valid non-loopback, non-unspecified IPv6 addresses (including `%zone`
+/// suffixes on link-local addresses) while leaving `::`, `::1`, timestamps and
+/// non-IP tokens untouched.
+fn scrub_ipv6(text: &str) -> String {
+    static IPV6_CAND: LazyLock<Regex> = LazyLock::new(|| regex(r"[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:%[A-Za-z0-9._-]+)?"));
+    IPV6_CAND
+        .replace_all(text, |caps: &Captures| {
+            let raw = caps.get(0).map_or("", |m| m.as_str());
+            let addr = raw.split('%').next().unwrap_or(raw);
+            if addr == "::" || addr == "::1" {
+                return raw.to_string();
+            }
+            match addr.parse::<std::net::IpAddr>() {
+                Ok(std::net::IpAddr::V6(ip)) if !ip.is_loopback() && !ip.is_unspecified() => "<address>".to_string(),
+                _ => raw.to_string(),
+            }
+        })
+        .into_owned()
+}
+
 /// Takes out what could identify the user or give access to something. `names` are the account and
 /// computer names of this PC, the longest first, because one can start with another.
 fn clean(text: &str, names: &[String]) -> String { clean_words(text, &name_words(names)) }
@@ -97,22 +233,32 @@ fn clean_words(text: &str, words: &[Regex]) -> String {
     // Linux, also as Proton shows it to a program (`Z:\home\name`).
     static HOME: LazyLock<Regex> = LazyLock::new(|| regex(
         r#"(?i)([\\/](?:Users|Documents and Settings|home)[\\/]+)(?:[^\\/:*?"'<>|\r\n]+([\\/])|[^\\/\s:*?"'<>|,;)]+)"#));
+    static URLENC_HOME: LazyLock<Regex> = LazyLock::new(|| regex(
+        r#"(?i)((?:%(?:25)?(?:2F|5C)|[\\/])(?:Users|Documents(?:%20|%2520)and(?:%20|%2520)Settings|home)(?:%(?:25)?(?:2F|5C)|[\\/])+)(?:(?:[^%/\\\s&"'<>|,;)]+|%25?20)+(%(?:25)?(?:2F|5C)|[\\/])|[^%/\\\s&"'<>|,;)]+)"#));
+    // Anchor before `\\` so `\\?\d:\users\bob\x` and JSON-escaped `C:\\Users\\bob\\a.zip` are not treated as UNC shares.
+    static UNC_SHARE: LazyLock<Regex> = LazyLock::new(|| regex(r#"(^|[^:\\\w])(\\\\[A-Za-z][A-Za-z0-9._-]*(?:\\[^\\\s"'<>|]+){2,})"#));
     static SECRETS: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| vec![
-        (regex(r"(?i)(%(?:2F|5C)(?:Users|home)(?:%(?:2F|5C))+)[^%/\\\s&]+"), "$1<user>"),
-        (regex(r"(?i)([\\/]userdata[\\/]+)\d+"), "$1<user>"),
+        (regex(r#"(?i)file(?:%3A|%253A)(?:%2F|%252F){2}[^\s"'<>|&;,:]+"#), "<prefix>"),
+        (regex(r#"(?i)(?:%255C%255C|%5C%5C)[^\s"'<>|&;,:]+?(?:%255C|%252F|%5C|%2F|[\\/])(?:Users|Documents(?:%20|%2520)and(?:%20|%2520)Settings|home)(?:%255C|%252F|%5C|%2F|[\\/])[^\s"'<>|&;,:]+"#), "<prefix>"),
+        (regex(r#"(?i)(?:%255C%255C|%5C%5C)[^\s"'<>|&;,:]+?(?:%255C|%252F|%5C|%2F|[\\/])[^\s"'<>|&;,:]+?(?:%255C|%252F|%5C|%2F|[\\/])[^\s"'<>|&;,:]+"#), "<prefix>"),
+        (regex(r#"(?i)(^|[^A-Za-z0-9_:])(?:%252F%252F|%2F%2F)[A-Za-z][^\s"'<>|&;,:]*?(?:%255C|%252F|%5C|%2F|[\\/])[^\s"'<>|&;,:]+?(?:%255C|%252F|%5C|%2F|[\\/])[^\s"'<>|&;,:]+"#), "$1<prefix>"),
+        (regex(r"(?i)((?:[\\/]|%(?:25)?(?:2F|5C))userdata(?:[\\/]|%(?:25)?(?:2F|5C))+)\d+"), "$1<user>"),
         (regex(r"\b7656119\d{10}\b"), "<user>"),
-        (regex(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"), "<secret>"),
         (regex(r"\b(?:gh[a-z]_|github_pat_|glpat-|sk-|sk_|xox[a-z]-|AKIA|ASIA|AIza|mfa\.)[A-Za-z0-9_-]{16,}"), "<secret>"),
+        (regex(r"(?i)\bACTV-[A-F0-9]{4,8}-[A-F0-9]{4,8}\b"), "<secret>"),
         // Discord: the token of an account or a bot, and the address of a webhook, which needs no other token.
         (regex(r"\b[A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}"), "<secret>"),
-        (regex(r#"(?i)(discord(?:app)?\.com/api/(?:v\d+/)?webhooks/)[^\s"'<>]+"#), "$1<secret>"),
+        (regex(r#"(?i)((?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/(?:v\d+/)?webhooks/)[^\s"'<>]+"#), "$1<secret>"),
         (regex(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]+"), "<secret>"),
-        (regex(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9+/_.=-]{8,}"), "$1 <secret>"),
         // One in quotes can have spaces.
         (regex(r#"(?i)([A-Z0-9_-]*(?:token|secret|passw(?:or)?d|api[_-]?key|webhook))("?'?\s*[:=]\s*)"[^"\r\n]+""#), "$1$2\"<secret>\""),
         (regex(r#"(?i)([A-Z0-9_-]*(?:token|secret|passw(?:or)?d|api[_-]?key|webhook))("?'?\s*[:=]\s*)'[^'\r\n]+'"#), "$1$2'<secret>'"),
         (regex(r#"(?i)([A-Z0-9_-]*(?:token|secret|passw(?:or)?d|api[_-]?key|webhook))("?'?\s*[:=]\s*)[^\s"'<,;&][^\s"',;&]*"#), "$1$2<secret>"),
+        (regex(r#"(?i)(\b(?:username|user_name|computername|computer_name|pcname|pc_name|hostname|host_name|machine_name|device_name|userdomain|serial_number|serialnumber)["']?\s*[:=]\s*)"[^"\r\n]+""#), "$1\"<user>\""),
+        (regex(r#"(?i)(\b(?:username|user_name|computername|computer_name|pcname|pc_name|hostname|host_name|machine_name|device_name|userdomain|serial_number|serialnumber)["']?\s*[:=]\s*)'[^'\r\n]+'"#), "$1'<user>'"),
+        (regex(r#"(?i)(\b(?:username|user_name|computername|computer_name|pcname|pc_name|hostname|host_name|machine_name|device_name|userdomain|serial_number|serialnumber)["']?\s*[:=]\s*)[^\s"'<,;&][^\s"',;&]*"#), "$1<user>"),
         (regex(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@]+@"), "$1"),
+        (regex(r"(?i)[A-Za-z0-9._%+\-]{1,64}(?:%40|%2540)(?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,24}\b"), "<email>"),
         (regex(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)*\.[A-Z]{2,}\b"), "<email>"),
         (regex(r"\bS-1-5-21(?:-\d+)+"), "<user>"),
         (regex(r"(?i)\b(?:[0-9A-F]{2}[:-]){5}[0-9A-F]{2}\b"), "<address>"),
@@ -120,9 +266,9 @@ fn clean_words(text: &str, words: &[Regex]) -> String {
         // surely an address.
         (regex(r"\b(?:10\.\d{1,3}|192\.168|169\.254|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b"), "<address>"),
         (regex(r"\b(?:\d{1,3}\.){3}\d{1,3}(:\d{2,5})\b"), "<address>$1"),
-        (regex(r"(?i)\b(?:(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|fe80::[0-9a-f:]+)\b"), "<address>"),
     ]);
     let text = CONTROL.replace_all(text, "");
+    let text = scrub_pem_blocks(&text);
     let mut text = HOME
         .replace_all(&text, |found: &Captures| {
             format!("{}<user>{}", &found[1], found.get(2).map_or("", |slash| slash.as_str()))
@@ -131,9 +277,17 @@ fn clean_words(text: &str, words: &[Regex]) -> String {
     static PREFIX: LazyLock<Regex> = LazyLock::new(|| regex(
         r#"(?i)(?:[\\/]+[^\s"<>/\\,;]+)*[\\/]+(?:compatdata[\\/]+\d+[\\/]+pfx|\.wine|drive_c)(?:[\\/]+[^\s"<>/\\,;]*)*"#));
     text = PREFIX.replace_all(&text, "<prefix>").into_owned();
+    text = UNC_SHARE.replace_all(&text, "$1<prefix>").into_owned();
     for (pattern, instead) in SECRETS.iter() {
         text = pattern.replace_all(&text, *instead).into_owned();
     }
+    text = URLENC_HOME
+        .replace_all(&text, |found: &Captures| {
+            format!("{}<user>{}", &found[1], found.get(2).map_or("", |slash| slash.as_str()))
+        })
+        .into_owned();
+    text = scrub_auth_headers(&text);
+    text = scrub_ipv6(&text);
     for word in words {
         // Twice, because two names next to each other share the character between them.
         for _ in 0..2 { text = word.replace_all(&text, "$1<user>$2").into_owned(); }
@@ -523,4 +677,113 @@ fn linux_identity_and_prefix_are_private() {
     assert!(!json_prefix.contains("bob") && !json_prefix.contains("SteamLibrary") && !json_prefix.contains("compatdata") && !json_prefix.contains("private"), "{json_prefix}");
     let extra = clean("https://discord.com/api/webhooks/123456/AbCdEfGhIjKlMnOp mac=AA:BB:CC:DD:EE:FF {\"webhook\":\"secretval\"}", &[]);
     assert!(!extra.contains("AbCdEfGhIjKlMnOp") && !extra.contains("AA:BB:CC:DD:EE:FF") && !extra.contains("secretval"), "{extra}");
+}
+
+#[test]
+fn decode_text_bytes_handles_utf8_bom_and_utf16_variants() {
+    let sample = "user=alice\n";
+    let mut utf8_bom = b"\xef\xbb\xbf".to_vec();
+    utf8_bom.extend_from_slice(sample.as_bytes());
+    assert_eq!(decode_text_bytes(&utf8_bom), sample);
+
+    let mut utf16le_bom = b"\xff\xfe".to_vec();
+    for u in sample.encode_utf16() {
+        utf16le_bom.extend_from_slice(&u.to_le_bytes());
+    }
+    assert_eq!(decode_text_bytes(&utf16le_bom), sample);
+
+    let mut utf16le_nobom = Vec::new();
+    for u in sample.encode_utf16() {
+        utf16le_nobom.extend_from_slice(&u.to_le_bytes());
+    }
+    assert_eq!(decode_text_bytes(&utf16le_nobom), sample);
+
+    let mut utf16be_bom = b"\xfe\xff".to_vec();
+    for u in sample.encode_utf16() {
+        utf16be_bom.extend_from_slice(&u.to_be_bytes());
+    }
+    assert_eq!(decode_text_bytes(&utf16be_bom), sample);
+
+    let mut utf16be_nobom = Vec::new();
+    for u in sample.encode_utf16() {
+        utf16be_nobom.extend_from_slice(&u.to_be_bytes());
+    }
+    assert_eq!(decode_text_bytes(&utf16be_nobom), sample);
+}
+
+#[test]
+fn hardened_pii_patterns_and_idempotency() {
+    let names = ["jane".to_string()];
+    let cases = [
+        // Double-encoded and mixed-separator user paths.
+        ("file=C%3A%255CUsers%255Cbob%255Cx", "file=C%3A%255CUsers%255C<user>%255Cx"),
+        ("path=%252Fhome%252Fbob%252Flog", "path=%252Fhome%252F<user>%252Flog"),
+        ("C%3A%5CDocuments%20and%20Settings%5Cbob%5Cx", "C%3A%5CDocuments%20and%20Settings%5C<user>%5Cx"),
+        ("url=C%3A%255CDocuments%2520and%2520Settings%252FBob%2520Smith/x", "url=C%3A%255CDocuments%2520and%2520Settings%252F<user>/x"),
+        ("file%3A%2F%2F%2Fhome%2Fbob%2Ffoo.log", "<prefix>"),
+        ("file%253A%252F%252FC%3A%2FUsers%2Fbob%2Fx", "<prefix>"),
+        // Encoded UNC paths.
+        ("%5C%5CDESKTOP-XYZ%5Cshare%5CUsers%5Cbob%5Clog.txt", "<prefix>"),
+        ("%255C%255CSERVER-PC%255Cshare%255Cfile.txt", "<prefix>"),
+        ("p=%2F%2FSERVER-PC%2Fshare%2Ffile.txt", "p=<prefix>"),
+        // URL-encoded Steam userdata paths.
+        ("Steam%5Cuserdata%5C12345678%5Cconfig", "Steam%5Cuserdata%5C<user>%5Cconfig"),
+        ("Steam%2Fuserdata%2F12345678%2Fconfig", "Steam%2Fuserdata%2F<user>%2Fconfig"),
+        ("Steam%255Cuserdata%255C12345678%255Cconfig", "Steam%255Cuserdata%255C<user>%255Cconfig"),
+        // URL-encoded emails.
+        ("mail=bob%40example.com&ok=1", "mail=<email>&ok=1"),
+        ("mail=alice%2540sub.example.org", "mail=<email>"),
+        // Plain UNC share paths without breaking device paths or JSON-escaped paths.
+        (r"\\SERVER-PC\share\file.txt", "<prefix>"),
+        (r"copy \\DESKTOP-XYZ\builds\run\log.txt ok", "copy <prefix> ok"),
+        (r"\\?\d:\users\bob\x", r"\\?\d:\users\<user>\x"),
+        (r#"{"zip":"C:\\Users\\bob\\a.zip"}"#, r#"{"zip":"C:\\Users\\<user>\\a.zip"}"#),
+        // Private key=value pairs (valid JSON preserved, idempotent).
+        ("username=alice user_name=bob", "username=<user> user_name=<user>"),
+        (r#"{"hostname": "DESKTOP-XYZ", "pc_name": "SERVER-PC", "serial_number": "SN9988"}"#,
+         r#"{"hostname": "<user>", "pc_name": "<user>", "serial_number": "<user>"}"#),
+        ("computername=SERVER-PC pcname=MYPC host_name=myhost machine_name=BOX1 device_name=DEV1 computer_name=SRV2 userdomain=HOME serialnumber=AB12",
+         "computername=<user> pcname=<user> host_name=<user> machine_name=<user> device_name=<user> computer_name=<user> userdomain=<user> serialnumber=<user>"),
+        // Discord PTB/Canary webhooks, auth headers, and activation codes.
+        ("https://ptb.discord.com/api/v10/webhooks/123456/AbCdEfGhIj", "https://ptb.discord.com/api/v10/webhooks/<secret>"),
+        ("https://canary.discord.com/api/webhooks/123456/AbCdEfGhIj", "https://canary.discord.com/api/webhooks/<secret>"),
+        ("Authorization: Bot abcdefgh12345", "Authorization: Bot <secret>"),
+        ("Authorization: Token abcdefgh12345", "Authorization: Token <secret>"),
+        ("Bot abcdef123456", "Bot <secret>"),
+        ("Token my_token_val", "Token <secret>"),
+        ("token received ok", "token received ok"),
+        ("code ACTV-1A2B-3C4D5E6F done", "code <secret> done"),
+        // IPv6 validation: redact non-loopback/non-unspecified, keep ::, ::1, timestamps and non-IP tokens.
+        ("src 2001:db8::1 dst fd12:3456:789a::1 ll fe80::1ff:fe23:4567:890a%eth0", "src <address> dst <address> ll <address>"),
+        ("loop ::1 unspec :: full_loop 0:0:0:0:0:0:0:1 time 12:00:01 word dead:beef:cafe", "loop ::1 unspec :: full_loop 0:0:0:0:0:0:0:1 time 12:00:01 word dead:beef:cafe"),
+        // URL-encoded URL with https%3A%2F%2F must not be misclassified as UNC share.
+        ("https%3A%2F%2Fexample.com%2Fa%2Fb", "https%3A%2F%2Fexample.com%2Fa%2Fb"),
+    ];
+    for (input, expected) in cases {
+        let once = clean(input, &names);
+        assert_eq!(once, expected, "input: {input}");
+        assert_eq!(clean(&once, &names), expected, "idempotency failed for: {once}");
+    }
+
+    // Valid JSON stays valid JSON after scrubbing.
+    let json_in = r#"{"hostname":"DESKTOP-XYZ","username":"alice","serial_number":"SN1234"}"#;
+    let json_out = clean(json_in, &names);
+    let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(parsed["hostname"], "<user>");
+    assert_eq!(parsed["username"], "<user>");
+    assert_eq!(parsed["serial_number"], "<user>");
+
+    // PEM private key blocks: terminated and truncated/unterminated (constructed dynamically for guards.sh).
+    let begin_rsa = format!("-----{} {}-----", "BEGIN", "RSA PRIVATE KEY");
+    let end_rsa = format!("-----{} {}-----", "END", "RSA PRIVATE KEY");
+    let terminated = format!("before {begin_rsa}\nMIIEowIBAAKCAQEA\n{end_rsa} after");
+    assert_eq!(clean(&terminated, &names), "before <secret> after");
+    assert_eq!(clean(&clean(&terminated, &names), &names), "before <secret> after");
+
+    let begin_pkcs8 = format!("-----{} {}-----", "BEGIN", "PKCS8 PRIVATE KEY");
+    let truncated = format!("hdr\n{begin_pkcs8}\nMIIEvgIBADANBgkqhkiG9w0B\nAAAAbbbbCCCCdddd\n\n[12:00:01] ok");
+    let scrubbed_trunc = clean(&truncated, &names);
+    assert_eq!(scrubbed_trunc, "hdr\n<secret>[12:00:01] ok");
+    assert!(!scrubbed_trunc.contains("MIIEvg"));
+    assert_eq!(clean(&scrubbed_trunc, &names), scrubbed_trunc);
 }
