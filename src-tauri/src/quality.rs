@@ -16,6 +16,8 @@ const AROUND: usize = 30;
 /// Shown frames for each engine frame up to which there are no extra ones, and from which there are.
 const NO_EXTRA: f64 = 1.02;
 const EXTRA: f64 = 1.5;
+/// Gap between consecutive presents at or above which a present stall/wedge is flagged.
+const PRESENT_STALL_MS: f64 = 1000.0;
 
 /// The frames of one zone's route.
 pub(crate) struct Zone {
@@ -29,20 +31,53 @@ pub(crate) struct Zone {
 /// The zones of a round from the text of its `camera.log` and `frames.csv`.
 pub(crate) fn zones(camera: &str, frames: &str) -> Vec<Zone> {
     let (ticks, windows) = windows(camera);
-    zones_in(camera, frames, ticks, &windows)
+    zones_and_present_in(camera, frames, ticks, &windows).0
 }
 
-/// `zones`, with the ticks in a second and the route of each zone as `windows` read them from the same `camera.log`.
-fn zones_in(camera: &str, frames: &str, ticks: i64, windows: &BTreeMap<usize, (i64, i64)>) -> Vec<Zone> {
-    let Some(frames) = parse_frames(frames) else { return Vec::new() };
+/// `zones` and PresentMon present metadata, with the ticks in a second and the route of each zone as `windows` read
+/// them from the same `camera.log`.
+fn zones_and_present_in(camera: &str, frames: &str, ticks: i64, windows: &BTreeMap<usize, (i64, i64)>) -> (Vec<Zone>, Value) {
+    let Some(frames) = parse_frames(frames) else { return (Vec::new(), Value::Null) };
     let counted = engine_frames(camera);
-    windows.iter().map(|(&index, &(from, to))| {
+    let mut modes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut dc: Vec<f64> = Vec::new();
+    let mut longest_gap_ms = 0.0f64;
+    let mut any_meta = false;
+    let zones: Vec<Zone> = windows.iter().map(|(&index, &(from, to))| {
         let inside = |at: &&(i64, u64)| (from..=to).contains(&at.0);
         let (first, last) = (counted.iter().find(inside), counted.iter().rfind(inside));
         let engine = first.zip(last).and_then(|(first, last)| last.1.checked_sub(first.1)).filter(|made| *made > 0).map(|made| made + 1);
-        let frames = frames_in(&frames, (from, to)).into_iter().map(|frame| ((frame.start - from) as f64 / ticks as f64, frame.ms)).collect();
+        let in_zone = frames_in(&frames, (from, to));
+        let mut prev: Option<(i64, Option<f64>)> = None;
+        for frame in &in_zone {
+            if let Some(mode) = frame.present_mode {
+                *modes.entry(mode.to_string()).or_insert(0) += 1;
+                any_meta = true;
+            }
+            if let Some(val) = frame.display_change_ms {
+                dc.push(val);
+                any_meta = true;
+            }
+            if frame.time_in_ms.is_some() {
+                any_meta = true;
+            }
+            if let Some((prev_start, prev_t)) = prev {
+                let gap = match (prev_t, frame.time_in_ms) {
+                    (Some(a), Some(b)) => (b - a).max(0.0),
+                    _ if ticks > 0 => (frame.start - prev_start).max(0) as f64 * 1000.0 / ticks as f64,
+                    _ => 0.0,
+                };
+                if gap > longest_gap_ms {
+                    longest_gap_ms = gap;
+                }
+            }
+            prev = Some((frame.start, frame.time_in_ms));
+        }
+        let frames = in_zone.into_iter().map(|frame| ((frame.start - from) as f64 / ticks as f64, frame.ms)).collect();
         Zone { index, frames, engine }
-    }).filter(|zone| !zone.frames.is_empty()).collect()
+    }).filter(|zone| !zone.frames.is_empty()).collect();
+    let present = if zones.is_empty() { Value::Null } else { build_present(modes, dc, longest_gap_ms, any_meta) };
+    (zones, present)
 }
 
 /// Tick and engine frame of each `F <n> <thread> <tick> <engine frame> ...` line.
@@ -102,6 +137,7 @@ fn text(path: &Path) -> String { fs::read(path).map(|raw| String::from_utf8_loss
 /// times, and each time both files were read and parsed anew.
 pub(crate) struct Round {
     pub zones: Vec<Zone>,
+    present: Value,
     /// The first and last tick of each zone's route, also of a zone without frames.
     windows: BTreeMap<usize, (i64, i64)>,
 }
@@ -111,7 +147,8 @@ pub(crate) fn read_round(folder: &Path) -> Round {
     let run = folder.join("run");
     let camera = text(&run.join("camera.log"));
     let (ticks, windows) = windows(&camera);
-    Round { zones: zones_in(&camera, &text(&run.join("frames.csv")), ticks, &windows), windows }
+    let (zones, present) = zones_and_present_in(&camera, &text(&run.join("frames.csv")), ticks, &windows);
+    Round { zones, present, windows }
 }
 
 /// For the flight's freecam.json. Null when the round in `folder` left no frames.
@@ -137,6 +174,36 @@ pub(crate) fn of_round(folder: &Path, read: &Round) -> Value {
         "ram_peak_mb": peak(Peak::Ram), "vram_peak_mb": peak(Peak::Vram), "vram_total_mb": peak(Peak::VramTotal),
         "graphics_card": graphics_card(&load, windows),
         "engine": engine(zones),
+        "present": read.present.clone(),
+    })
+}
+
+/// PresentMode counts, MsBetweenDisplayChange percentiles, and present-stall/wedge detection across zones.
+/// Returns Null for minimal legacy CSVs without optional PresentMon columns and without a stall.
+fn build_present(modes: BTreeMap<String, u64>, dc: Vec<f64>, longest_gap_ms: f64, any_meta: bool) -> Value {
+    let stall_detected = longest_gap_ms >= PRESENT_STALL_MS;
+    if !any_meta && !stall_detected {
+        return Value::Null;
+    }
+    let display_change = if dc.is_empty() {
+        Value::Null
+    } else {
+        let ordered = in_order(dc.into_iter());
+        let mean = ordered.iter().sum::<f64>() / ordered.len() as f64;
+        json!({
+            "count": ordered.len(),
+            "mean_ms": round(mean, 2),
+            "p50_ms": percentile(&ordered, 50.0).map(|ms| round(ms, 2)),
+            "p95_ms": percentile(&ordered, 95.0).map(|ms| round(ms, 2)),
+            "p99_ms": percentile(&ordered, 99.0).map(|ms| round(ms, 2)),
+        })
+    };
+    json!({
+        "present_modes": modes,
+        "display_change": display_change,
+        "longest_gap_ms": round(longest_gap_ms, 1),
+        "stall_detected": stall_detected,
+        "stall_threshold_ms": PRESENT_STALL_MS,
     })
 }
 
@@ -204,7 +271,56 @@ mod tests {
         assert_eq!((&found["over50"], &found["over100"], &found["over250"]), (&json!(1), &json!(1), &json!(1)));
         assert_eq!(found["slowest"][0], json!({"zone": 3, "second": 0.5, "ms": 300.0}));
         assert_eq!((&found["p999_ms"], &found["low_01pct_fps"], &found["stutter_pct"]), (&json!(10.0), &json!(3.3), &json!(2.92)));
-        assert!(found["engine"].is_null() && found["vram_peak_mb"].is_null());
+        assert!(found["engine"].is_null() && found["vram_peak_mb"].is_null() && found["present"].is_null());
+    }
+
+    #[test]
+    fn present_metadata_and_stalls_are_reported_when_available() {
+        let dir = crate::build_repairs::ScratchFolder::new("qualitypresent").unwrap();
+        let run = dir.0.join("run");
+        fs::create_dir_all(&run).unwrap();
+        fs::write(run.join("camera.log"), "H 2 1000 20 1 10\nU 1 21 2 6 1\nP 4 10000\nP 5 15000\n").unwrap();
+
+        // Normal PresentMon 2.6.1 capture with PresentMode, MsBetweenDisplayChange, TimeInMs.
+        let mut csv = "Application,ProcessID,SwapChainAddress,PresentMode,TimeInMs,MsBetweenPresents,MsBetweenDisplayChange,CPUStartQPC\n".to_string();
+        for i in 0..100 {
+            let mode = if i < 80 { "Hardware: Independent Flip" } else { "Composed: Flip" };
+            let dc = if i == 99 { "25.0" } else if i == 0 { "NA" } else { "10.0" };
+            let t = 100.0 + i as f64 * 10.0;
+            csv.push_str(&format!("demo.exe,42,0xA,{mode},{t:.1},10.0,{dc},{}\n", 10_000 + i * 10));
+        }
+        fs::write(run.join("frames.csv"), &csv).unwrap();
+        let p = of(&dir.0)["present"].clone();
+        assert_eq!(p["present_modes"]["Hardware: Independent Flip"], json!(80));
+        assert_eq!(p["present_modes"]["Composed: Flip"], json!(20));
+        assert_eq!(p["display_change"]["count"], json!(99));
+        assert_eq!(p["display_change"]["p50_ms"], json!(10.0));
+        assert_eq!(p["display_change"]["p99_ms"], json!(25.0));
+        assert_eq!(p["longest_gap_ms"], json!(10.0));
+        assert_eq!(p["stall_detected"], json!(false));
+
+        // TimeInMs jump >= 1000 ms triggers stall_detected.
+        let stall_csv = "\
+Application,ProcessID,SwapChainAddress,PresentMode,TimeInMs,MsBetweenPresents,MsBetweenDisplayChange,CPUStartQPC
+demo.exe,42,0xA,Hardware: Independent Flip,100.0,10.0,10.0,10000
+demo.exe,42,0xA,Hardware: Independent Flip,1350.0,1250.0,1250.0,11250
+";
+        fs::write(run.join("frames.csv"), stall_csv).unwrap();
+        let stall = of(&dir.0)["present"].clone();
+        assert_eq!(stall["longest_gap_ms"], json!(1250.0));
+        assert_eq!(stall["stall_detected"], json!(true));
+
+        // QPC-only jump >= 1000 ms without optional columns also detects stall.
+        let qpc_stall = "\
+Application,ProcessID,SwapChainAddress,MsBetweenPresents,CPUStartQPC
+demo.exe,42,0xA,10.0,10000
+demo.exe,42,0xA,1100.0,11100
+";
+        fs::write(run.join("frames.csv"), qpc_stall).unwrap();
+        let qpc = of(&dir.0)["present"].clone();
+        assert_eq!(qpc["longest_gap_ms"], json!(1100.0));
+        assert_eq!(qpc["stall_detected"], json!(true));
+        assert!(qpc["display_change"].is_null());
     }
 
     #[test]
