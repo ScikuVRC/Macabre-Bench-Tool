@@ -1950,9 +1950,9 @@ fn elevated_repair_grant_line(account: Option<&str>) -> String {
             let grant = powershell_quoted(&format!("{}:(OI)(CI)F", user.trim()));
             // A file alone takes no rights for things below it.
             let alone = powershell_quoted(&format!("{}:F", user.trim()));
-            format!("if ($all) {{ icacls $p /grant {grant} /T /C /Q 2>&1 | Out-Null }} elseif (Test-Path -LiteralPath $p -PathType Container) {{ icacls $p /grant {grant} /C /Q 2>&1 | Out-Null }} else {{ icacls $p /grant {alone} /C /Q 2>&1 | Out-Null }}")
+            format!("if ($all) {{ icacls $p /grant {grant} /T /C /L /Q 2>&1 | Out-Null }} elseif (Test-Path -LiteralPath $p -PathType Container) {{ icacls $p /grant {grant} /C /L /Q 2>&1 | Out-Null }} else {{ icacls $p /grant {alone} /C /L /Q 2>&1 | Out-Null }}")
         }
-        _ => "if ($all) { icacls $p /reset /T /C /Q 2>&1 | Out-Null } else { icacls $p /reset /C /Q 2>&1 | Out-Null }".to_string(),
+        _ => "if ($all) { icacls $p /reset /T /C /L /Q 2>&1 | Out-Null } else { icacls $p /reset /C /L /Q 2>&1 | Out-Null }".to_string(),
     }
 }
 
@@ -5008,7 +5008,7 @@ const RESET_KIT_PERMISSIONS_PS: &str = r#"function Reset-KitPermissions([string[
             }
             $global:LASTEXITCODE = $code
         }
-        icacls  = { if ($all) { icacls.exe $folder /reset /T /C /Q } else { icacls.exe $folder /reset /C /Q } }
+        icacls  = { if ($all) { icacls.exe $folder /reset /T /C /L /Q } else { icacls.exe $folder /reset /C /L /Q } }
     }
     $isLink = {
         param($path)
@@ -9934,17 +9934,17 @@ $made += if (Test-Path "$kit\new.dll") { ' written' } else { ' kept' }
         let script = elevated_repair_script(&paths, Some(r"DESKTOP\tester"));
         assert!(script.contains("takeown /F $p /R /D Y"), "takeown must run without /A: {}", script);
         assert!(!script.contains("/R /A"), "the Administrators group must not take ownership: {}", script);
-        assert!(script.contains(r"icacls $p /grant 'DESKTOP\tester:(OI)(CI)F' /T /C /Q"), "the interactive user must get an explicit grant: {}", script);
+        assert!(script.contains(r"icacls $p /grant 'DESKTOP\tester:(OI)(CI)F' /T /C /L /Q"), "the interactive user must get an explicit grant: {}", script);
         assert!(!script.contains("/reset"), "a plain inherited-ACL reset must not be used when the account is known: {}", script);
 
         // Without an account (no USERNAME env), the script falls back to the old reset.
         let fallback = elevated_repair_script(&paths, None);
-        assert!(fallback.contains("icacls $p /reset /T /C /Q"), "fallback: {}", fallback);
+        assert!(fallback.contains("icacls $p /reset /T /C /L /Q"), "fallback: {}", fallback);
         assert!(fallback.contains("takeown /F $p /R /D Y"), "fallback takeown: {}", fallback);
 
         // An account with an apostrophe must stay a valid single-quoted PowerShell string.
         let odd = elevated_repair_script(&paths, Some("O'BRIEN\\user"));
-        assert!(odd.contains("icacls $p /grant 'O''BRIEN\\user:(OI)(CI)F' /T /C /Q"), "escaped account: {}", odd);
+        assert!(odd.contains("icacls $p /grant 'O''BRIEN\\user:(OI)(CI)F' /T /C /L /Q"), "escaped account: {}", odd);
     }
 
     #[test]
@@ -9953,12 +9953,12 @@ $made += if (Test-Path "$kit\new.dll") { ' written' } else { ' kept' }
         let script = reset_kit_permissions_script(&paths, Some(r"DESKTOP\tester"));
         assert!(script.contains("takeown /F $p /R /D Y"), "takeown must run without /A: {}", script);
         assert!(!script.contains("/R /A"), "the Administrators group must not take ownership: {}", script);
-        assert!(script.contains(r"icacls $p /grant 'DESKTOP\tester:(OI)(CI)F' /T /C /Q"), "the interactive user must get an explicit grant: {}", script);
+        assert!(script.contains(r"icacls $p /grant 'DESKTOP\tester:(OI)(CI)F' /T /C /L /Q"), "the interactive user must get an explicit grant: {}", script);
         assert!(!script.contains("/reset"), "a plain inherited-ACL reset must not be used when the account is known: {}", script);
 
         // Without an account (no USERNAME env), the script falls back to the old reset.
         let fallback = reset_kit_permissions_script(&paths, None);
-        assert!(fallback.contains("icacls $p /reset /T /C /Q"), "fallback: {}", fallback);
+        assert!(fallback.contains("icacls $p /reset /T /C /L /Q"), "fallback: {}", fallback);
         assert!(fallback.contains("takeown /F $p /R /D Y"), "fallback takeown: {}", fallback);
     }
 
@@ -10003,13 +10003,13 @@ $made += if (Test-Path "$kit\new.dll") { ' written' } else { ' kept' }
         let (calls, said) = with_a_takeown_that_wants('J', 'J', "repair", &repair);
         assert_eq!(calls, [
             format!("takeown /F {folder} /R /D Y"), format!("takeown /F {folder} /R /D J"),
-            format!(r"icacls {folder} /grant DESKTOP\tester:(OI)(CI)F /T /C /Q"),
+            format!(r"icacls {folder} /grant DESKTOP\tester:(OI)(CI)F /T /C /L /Q"),
         ], "{said}");
         assert!(!said.contains("takeown failed"), "{said}");
         let (calls, said) = with_a_takeown_that_wants('J', 'J', "kit", &kit);
         assert_eq!(calls, [
             format!("takeown /F {folder} /R /A /D Y"), format!("takeown /F {folder} /R /A /D J"),
-            format!("icacls {folder} /reset /T /C /Q"),
+            format!("icacls {folder} /reset /T /C /L /Q"),
         ], "{said}");
         assert!(!said.contains("did not work"), "{said}");
 
@@ -10254,7 +10254,7 @@ $p.Kill(); $p.WaitForExit()
         fs::remove_dir(kit.join("results").join("link")).unwrap();
         assert!(!calls.iter().any(|call| call.contains(r"results\link") || call.contains(r"\other")), "{calls:?}");
         for expected in [format!("takeown /F {in_kit} /A"), format!("takeown /F {in_kit}\\results /A"), format!("takeown /F {in_kit}\\results\\run /R /A /D Y"),
-            format!("icacls {in_kit}\\results /reset /C /Q"), format!("icacls {in_kit}\\zips /reset /T /C /Q")] {
+            format!("icacls {in_kit}\\results /reset /C /L /Q"), format!("icacls {in_kit}\\zips /reset /T /C /L /Q")] {
             assert!(calls.contains(&expected), "{expected}: {calls:?} {said}");
         }
     }
