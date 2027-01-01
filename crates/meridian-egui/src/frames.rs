@@ -114,13 +114,21 @@ pub fn fps_by_second(value: &Value) -> Value {
 #[derive(Default)]
 pub struct FrameStore {
     entries: HashMap<String, FramePayload>,
+    pending: HashMap<String, std::sync::mpsc::Receiver<FramePayload>>,
     failed: HashMap<String, u64>,
     /// What each open chart draws, and for which flights. The window is drawn many times a second.
     models: HashMap<String, (Vec<ChartRequest>, Rc<PlotModel>)>,
 }
 
+/// State of a non-blocking frame-time load.
+pub enum FrameLoad<'a> {
+    Ready(&'a FramePayload),
+    Loading,
+}
+
 impl FrameStore {
     /// `pass` is `Context::cumulative_pass_nr`: an open graph asks in every pass.
+    #[allow(dead_code)]
     pub fn get(&mut self, dir: &str, pass: u64) -> &FramePayload {
         self.get_with(dir, pass, bridge::flight_frames)
     }
@@ -139,7 +147,75 @@ impl FrameStore {
         payload
     }
 
-    /// The model of the chart `key`. All its flights were read (`get`), and what was read stays for the session.
+    /// Non-blocking load keyed by `dir`. Spawns a background worker on miss or retry and
+    /// calls `ctx.request_repaint()` when it finishes.
+    pub fn poll_or_spawn(&mut self, dir: &str, pass: u64, ctx: &egui::Context) -> FrameLoad<'_> {
+        let ctx = ctx.clone();
+        self.poll_or_spawn_with(
+            dir,
+            pass,
+            move |dir_owned| bridge::flight_frames(&dir_owned),
+            move || ctx.request_repaint(),
+        )
+    }
+
+    fn poll_or_spawn_with(
+        &mut self,
+        dir: &str,
+        pass: u64,
+        read: impl FnOnce(String) -> Value + Send + 'static,
+        notify: impl FnOnce() + Send + 'static,
+    ) -> FrameLoad<'_> {
+        if let Some(result) = self.pending.get(dir).map(|rx| rx.try_recv()) {
+            match result {
+                Ok(payload) => {
+                    self.pending.remove(dir);
+                    if payload.ok {
+                        self.failed.remove(dir);
+                    } else {
+                        self.failed.insert(dir.to_string(), pass);
+                    }
+                    self.entries.insert(dir.to_string(), payload);
+                    return FrameLoad::Ready(&self.entries[dir]);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return FrameLoad::Loading,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.pending.remove(dir);
+                    self.entries.insert(
+                        dir.to_string(),
+                        FramePayload {
+                            ok: false,
+                            message: "Could not read frame times (worker stopped).".to_string(),
+                            zones: Vec::new(),
+                            gpu_limited_from_pct: 85.0,
+                        },
+                    );
+                    self.failed.insert(dir.to_string(), pass);
+                    return FrameLoad::Ready(&self.entries[dir]);
+                }
+            }
+        }
+
+        let opened_again = self.failed.get(dir).is_some_and(|last| pass > last + 1);
+        if !opened_again && self.entries.contains_key(dir) {
+            if !self.entries[dir].ok {
+                self.failed.insert(dir.to_string(), pass);
+            }
+            return FrameLoad::Ready(&self.entries[dir]);
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir_owned = dir.to_string();
+        std::thread::spawn(move || {
+            let payload = parse_payload(&read(dir_owned));
+            let _ = tx.send(payload);
+            notify();
+        });
+        self.pending.insert(dir.to_string(), rx);
+        FrameLoad::Loading
+    }
+
+    /// The model of the chart `key`. All its flights were read (`get` or `poll_or_spawn`), and what was read stays for the session.
     fn model(&mut self, key: &str, requests: &[ChartRequest]) -> Result<Rc<PlotModel>, String> {
         if let Some((_, model)) = self.models.get(key).filter(|(of, _)| of == requests) {
             return Ok(model.clone());
@@ -415,19 +491,36 @@ pub fn frame_chart_panel(
     ui.add_space(2.0);
 
     let pass = ui.ctx().cumulative_pass_nr();
+    let mut loading = false;
     let mut failed = None;
-    for request in requests {
-        let payload = store.get(&request.dir, pass);
-        if !payload.ok && failed.is_none() {
-            let prefix = if requests.len() > 1 { format!("{}: ", request.letter) } else { String::new() };
-            failed = Some(format!("{prefix}{}", payload.message));
+    let mut gpu_limited_from_pct = None;
+    for (idx, request) in requests.iter().enumerate() {
+        match store.poll_or_spawn(&request.dir, pass, ui.ctx()) {
+            FrameLoad::Loading => loading = true,
+            FrameLoad::Ready(payload) => {
+                if !payload.ok && failed.is_none() {
+                    let prefix = if requests.len() > 1 { format!("{}: ", request.letter) } else { String::new() };
+                    failed = Some(format!("{prefix}{}", payload.message));
+                }
+                if idx == 0 {
+                    gpu_limited_from_pct = Some(payload.gpu_limited_from_pct);
+                }
+            }
         }
+    }
+    if loading {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        ui.horizontal(|ui| {
+            ui.spinner();
+            muted(ui, p, "Loading frame times...", 12.5);
+        });
+        return;
     }
     if let Some(message) = failed {
         muted(ui, p, &message, 12.5);
         return;
     }
-    let Some(gpu_limited_from_pct) = requests.first().map(|r| store.get(&r.dir, pass).gpu_limited_from_pct) else { return };
+    let Some(gpu_limited_from_pct) = gpu_limited_from_pct else { return };
     let model = match store.model(key, requests) {
         Ok(model) => model,
         Err(message) => {
@@ -765,5 +858,146 @@ mod tests {
         assert!(ok_at(21, failed()));
         assert!(ok_at(90, failed()));
         assert_eq!(reads.get(), 3);
+    }
+
+    #[test]
+    fn poll_or_spawn_loads_once_without_blocking_and_transitions_to_ready() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::time::{Duration, Instant};
+
+        let mut store = FrameStore::default();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+        let reads_worker = Arc::clone(&reads);
+        assert!(matches!(
+            store.poll_or_spawn_with(
+                "flight",
+                1,
+                move |_| {
+                    reads_worker.fetch_add(1, Ordering::SeqCst);
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                    json!({"ok": true, "zones": [{"index": 0, "seconds": 1.0, "at": [0.0], "ms": [16.6]}]})
+                },
+                move || {
+                    let _ = done_tx.send(());
+                }
+            ),
+            FrameLoad::Loading
+        ));
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Polling again while the worker is in flight must not spawn a second thread.
+        let reads_second = Arc::clone(&reads);
+        assert!(matches!(
+            store.poll_or_spawn_with(
+                "flight",
+                2,
+                move |_| {
+                    reads_second.fetch_add(1, Ordering::SeqCst);
+                    json!({"ok": true, "zones": []})
+                },
+                || {}
+            ),
+            FrameLoad::Loading
+        ));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+        release_tx.send(()).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let ready = loop {
+            match store.poll_or_spawn_with("flight", 3, |_| panic!("must not respawn"), || {}) {
+                FrameLoad::Ready(payload) => break payload.clone(),
+                FrameLoad::Loading if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                FrameLoad::Loading => panic!("timed out waiting for FrameLoad::Ready"),
+            }
+        };
+        assert!(ready.ok);
+        assert_eq!(ready.zones.len(), 1);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn poll_or_spawn_retries_failed_load_only_when_reopened() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::time::{Duration, Instant};
+
+        fn wait_ready(
+            store: &mut FrameStore,
+            dir: &str,
+            pass: u64,
+            answer: Value,
+            reads: &Arc<AtomicUsize>,
+        ) -> FramePayload {
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            let reads_worker = Arc::clone(reads);
+            match store.poll_or_spawn_with(
+                dir,
+                pass,
+                move |_| {
+                    reads_worker.fetch_add(1, Ordering::SeqCst);
+                    answer
+                },
+                move || {
+                    let _ = done_tx.send(());
+                },
+            ) {
+                FrameLoad::Ready(payload) => return payload.clone(),
+                FrameLoad::Loading => {}
+            }
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match store.poll_or_spawn_with(dir, pass, |_| panic!("must not respawn"), || {}) {
+                    FrameLoad::Ready(payload) => return payload.clone(),
+                    FrameLoad::Loading if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                    FrameLoad::Loading => panic!("timed out waiting for FrameLoad::Ready"),
+                }
+            }
+        }
+
+        let mut store = FrameStore::default();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let failed = json!({"ok": false, "message": "locked"});
+        let ok = json!({"ok": true, "zones": []});
+
+        let first = wait_ready(&mut store, "flight", 7, failed, &reads);
+        assert!(!first.ok && first.message == "locked");
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+        // Consecutive pass stays cached as failed.
+        let cached = wait_ready(&mut store, "flight", 8, ok.clone(), &reads);
+        assert!(!cached.ok);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+        // Gap of more than one pass triggers a fresh async retry.
+        let retried = wait_ready(&mut store, "flight", 10, ok, &reads);
+        assert!(retried.ok);
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn poll_or_spawn_handles_disconnected_worker() {
+        let mut store = FrameStore::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+        store.pending.insert("flight".to_string(), rx);
+        match store.poll_or_spawn_with("flight", 5, |_| panic!("must not spawn"), || {}) {
+            FrameLoad::Ready(payload) => assert!(!payload.ok),
+            FrameLoad::Loading => panic!("disconnected worker should finish as failed payload"),
+        }
+        assert!(!store.pending.contains_key("flight"));
+        assert_eq!(store.failed.get("flight"), Some(&5));
     }
 }
