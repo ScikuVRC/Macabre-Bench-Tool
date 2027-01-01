@@ -340,6 +340,9 @@ $extra = @(foreach ($e in $ExtraEnv) {
 # The same again for launchers that clear their own variables first: launch_env.ps1 applies these last.
 if ($ExtraEnv.Count) { $env:BENCH_ENV = $ExtraEnv -join ';'; $extra += 'BENCH_ENV' }
 if ($Console) { $env:BENCH_CONSOLE = $Console; $extra += 'BENCH_CONSOLE' }
+if ($Play -match '["\r\n\0]' -or -not (Test-Path -LiteralPath $Play -PathType Leaf)) {
+    throw "Refusing invalid play script path: $Play"
+}
 # Without administrator rights, also when the bench has them for PresentMon.
 $launcher = Start-BuildProcess (Get-WindowsPowerShell) ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $Play + '"') "$Out\$Tag.stdout.log" "$Out\$Tag.stderr.log"
 Remove-Item "Env:$DataEnv"
