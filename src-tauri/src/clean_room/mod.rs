@@ -21,6 +21,8 @@ mod shadow;
 mod topology;
 mod cli;
 
+pub(crate) use crash::extract_crash_summary;
+pub(crate) use rt::parse_mothercore_rt;
 pub(crate) use shadow::{
     maybe_shadow_audit, maybe_shadow_crash, maybe_shadow_preflight, read_frames_csv_beside as shadow_frames_csv,
     shadow_enabled, LegacyAuditView, LegacyFindingView,

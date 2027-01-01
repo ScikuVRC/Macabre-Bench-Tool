@@ -693,7 +693,11 @@ impl Flight {
                     summary["watchdog"] = json!(stop);
                     summary["note"] = Value::Null;
                 } else if let Some(crash) = audit::classify_crash(&flown.log, flown.report.as_ref().and_then(|r| r.game_exit_code)) {
-                    summary["crash"] = json!({"code": crash.code, "title": crash.title, "advice": crash.advice});
+                    let mut entry = json!({"code": crash.code, "title": crash.title, "advice": crash.advice});
+                    if let Some(diag) = crate::clean_room::extract_crash_summary(&[&flown.log]) {
+                        entry["summary"] = json!(diag);
+                    }
+                    summary["crash"] = entry;
                 }
                 if crate::clean_room::shadow_enabled() {
                     crate::clean_room::maybe_shadow_crash(
@@ -773,8 +777,19 @@ impl Flight {
                     flight,
                 );
             }
-            summary["check"] = json!({"overall": receipt["overall"], "gates": receipt["gates"], "parity": receipt["parity"],
+            let rt_details = crate::clean_room::parse_mothercore_rt(
+                warm.as_ref().map(|warm| warm.log.as_str()).unwrap_or(""),
+                &measured.log,
+            );
+            if let Some(ref details) = rt_details {
+                receipt["rt_details"] = json!(details);
+            }
+            let mut check = json!({"overall": receipt["overall"], "gates": receipt["gates"], "parity": receipt["parity"],
                 "findings": checked.findings.iter().map(|f| json!({"what": f.what, "evidence": f.evidence})).collect::<Vec<_>>(), "cut_logs": cut});
+            if let Some(ref details) = rt_details {
+                check["rt_details"] = json!(details);
+            }
+            summary["check"] = check;
             self.write_json(&flight.join("gate_receipt.json"), &receipt);
         }
         summary["hardware"] = json!(run_hardware(&read_state()));

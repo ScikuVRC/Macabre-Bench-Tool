@@ -248,3 +248,52 @@ fn report(
         not_judged,
     }
 }
+
+/// Extract a deduplicated one-line crash summary (error codes and module names, in first-appearance order)
+/// from log texts after stripping ANSI escapes and ignoring advisory hint lines.
+pub(crate) fn extract_crash_summary(texts: &[&str]) -> Option<String> {
+    use regex::Regex;
+    use std::sync::OnceLock;
+
+    static CODE_RES: OnceLock<Vec<Regex>> = OnceLock::new();
+    let res = CODE_RES.get_or_init(|| {
+        [
+            r"0x[0-9A-Fa-f]{8}",
+            r"VK_ERROR_[A-Z0-9_]+",
+            r"DXGI_ERROR_[A-Z0-9_]+",
+            r"(?i)\b[A-Za-z0-9_.-]+\.(?:dll|exe|so)\b",
+        ]
+        .iter()
+        .map(|p| Regex::new(p).expect("fixed crash regex"))
+        .collect()
+    });
+
+    let mut seen: Vec<String> = Vec::new();
+    for text in texts {
+        let filtered = fatal_records(text).join("\n");
+        let mut found: Vec<(usize, String)> = Vec::new();
+        for re in res.iter() {
+            for m in re.find_iter(&filtered) {
+                found.push((m.start(), m.as_str().to_string()));
+            }
+        }
+        found.sort_by_key(|(pos, _)| *pos);
+        for (_, token) in found {
+            if !seen.iter().any(|t| t.eq_ignore_ascii_case(&token)) {
+                seen.push(token);
+            }
+        }
+        if seen.len() >= 12 {
+            break;
+        }
+    }
+    if seen.is_empty() {
+        return None;
+    }
+    seen.truncate(12);
+    let mut summary = scrub_pii(&seen.join(", "));
+    if summary.chars().count() > 500 {
+        summary = summary.chars().take(500).collect();
+    }
+    Some(summary)
+}

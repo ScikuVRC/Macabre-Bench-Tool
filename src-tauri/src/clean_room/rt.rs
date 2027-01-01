@@ -78,3 +78,104 @@ pub(super) fn evaluate(warm: &str, measured: &str) -> GateVerdict {
             && e.memory.is_some_and(|n| n > 0.0),
     )
 }
+
+/// Structured Mothercore RT telemetry counters (`mothercore-rt-v1` schema).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct MothercoreRtStats {
+    pub schema: &'static str,
+    pub rt_windows: u64,
+    pub rt_nonzero_windows: u64,
+    pub peak_builds: u64,
+    pub peak_tlas: u64,
+    pub peak_refused: u64,
+    pub refused_bad: u64,
+    pub instance_misses_max: u64,
+    pub sum_instance_misses: u64,
+    pub dispatches_dropped_not_ready_max: u64,
+    pub sum_dispatches_dropped_not_ready: u64,
+    pub updates_without_source_max: u64,
+    pub copies_without_source_max: u64,
+    pub title_failed_allocations_max: u64,
+    pub not_ready_skips_max: u64,
+    pub readback_cfg_lines: u64,
+    pub equivalence_all_zero: bool,
+}
+
+/// Parse structured Mothercore `RT: 10s:` telemetry windows across warm-up and measured logs.
+/// Returns `None` when no Mothercore RT window line is present.
+pub(crate) fn parse_mothercore_rt(warm: &str, measured: &str) -> Option<MothercoreRtStats> {
+    use regex::Regex;
+    use std::sync::OnceLock;
+
+    static RT_RE: OnceLock<Regex> = OnceLock::new();
+    static UWS_RE: OnceLock<Regex> = OnceLock::new();
+    static CWS_RE: OnceLock<Regex> = OnceLock::new();
+    static TFA_RE: OnceLock<Regex> = OnceLock::new();
+    static SKIP_RE: OnceLock<Regex> = OnceLock::new();
+    static RB_RE: OnceLock<Regex> = OnceLock::new();
+
+    let rt_re = RT_RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"RT:\s*10\s*s:\s*builds=(\d+),\s*updates=(\d+),\s*tlas=(\d+),",
+            r".*?refused=(\d+),\s*instance_misses=(\d+),\s*dispatches_dropped_not_ready=(\d+)"
+        ))
+        .expect("fixed regex")
+    });
+    let uws_re = UWS_RE.get_or_init(|| Regex::new(r"updates_without_source=(\d+)").expect("fixed regex"));
+    let cws_re = CWS_RE.get_or_init(|| Regex::new(r"copies_without_source=(\d+)").expect("fixed regex"));
+    let tfa_re = TFA_RE.get_or_init(|| Regex::new(r"title_failed_allocations=(\d+)").expect("fixed regex"));
+    let skip_re = SKIP_RE.get_or_init(|| Regex::new(r"not_ready_skips=(\d+)").expect("fixed regex"));
+    let rb_re = RB_RE.get_or_init(|| Regex::new(r"readback\s+#(\d+):").expect("fixed regex"));
+
+    let mut stats = MothercoreRtStats {
+        schema: "mothercore-rt-v1",
+        ..MothercoreRtStats::default()
+    };
+
+    for log in [warm, measured] {
+        for cap in rt_re.captures_iter(log) {
+            stats.rt_windows += 1;
+            let builds: u64 = cap[1].parse().unwrap_or(0);
+            let updates: u64 = cap[2].parse().unwrap_or(0);
+            let tlas: u64 = cap[3].parse().unwrap_or(0);
+            let refused: u64 = cap[4].parse().unwrap_or(0);
+            let misses: u64 = cap[5].parse().unwrap_or(0);
+            let dropped: u64 = cap[6].parse().unwrap_or(0);
+            if builds > 0 || updates > 0 || tlas > 0 {
+                stats.rt_nonzero_windows += 1;
+            }
+            stats.peak_builds = stats.peak_builds.max(builds);
+            stats.peak_tlas = stats.peak_tlas.max(tlas);
+            stats.peak_refused = stats.peak_refused.max(refused);
+            if refused > 0 {
+                stats.refused_bad += 1;
+            }
+            stats.sum_instance_misses += misses;
+            stats.instance_misses_max = stats.instance_misses_max.max(misses);
+            stats.sum_dispatches_dropped_not_ready += dropped;
+            stats.dispatches_dropped_not_ready_max = stats.dispatches_dropped_not_ready_max.max(dropped);
+        }
+        for (slot, re) in [
+            (&mut stats.updates_without_source_max, uws_re),
+            (&mut stats.copies_without_source_max, cws_re),
+            (&mut stats.title_failed_allocations_max, tfa_re),
+            (&mut stats.not_ready_skips_max, skip_re),
+        ] {
+            if let Some(m) = re.captures_iter(log).filter_map(|c| c[1].parse::<u64>().ok()).max() {
+                *slot = (*slot).max(m);
+            }
+        }
+        stats.readback_cfg_lines += rb_re.captures_iter(log).count() as u64;
+    }
+
+    if stats.rt_windows == 0 {
+        return None;
+    }
+    stats.equivalence_all_zero = stats.updates_without_source_max == 0
+        && stats.copies_without_source_max == 0
+        && stats.dispatches_dropped_not_ready_max == 0
+        && stats.title_failed_allocations_max == 0
+        && stats.instance_misses_max == 0
+        && stats.refused_bad == 0;
+    Some(stats)
+}

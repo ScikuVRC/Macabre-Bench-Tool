@@ -649,6 +649,62 @@ mod parity {
         let diff = format_audit_diff(&shadow_g1b_view("forced_wait", ""), Some(good_csv()));
         assert!(diff.contains("overall=HOLD baseline=hold"));
     }
+
+    #[test]
+    fn mothercore_rt_parser_extracts_structured_counters_and_skips_non_mothercore() {
+        assert_eq!(rt::parse_mothercore_rt("no rt lines", "still nothing"), None);
+
+        let clean = "\
+RT: 10s: builds=120, updates=45, tlas=2, extra=1, refused=0, instance_misses=0, dispatches_dropped_not_ready=0\n\
+RT: 10s: builds=0, updates=0, tlas=0, extra=0, refused=0, instance_misses=0, dispatches_dropped_not_ready=0\n\
+readback #1: ok\n";
+        let stats = rt::parse_mothercore_rt("", clean).expect("mothercore stats");
+        assert_eq!(stats.schema, "mothercore-rt-v1");
+        assert_eq!((stats.rt_windows, stats.rt_nonzero_windows), (2, 1));
+        assert_eq!((stats.peak_builds, stats.peak_tlas), (120, 2));
+        assert_eq!(stats.readback_cfg_lines, 1);
+        assert!(stats.equivalence_all_zero);
+
+        let faulty = "\
+RT: 10s: builds=50, updates=10, tlas=1, refused=2, instance_misses=3, dispatches_dropped_not_ready=1\n\
+RT: 10s: builds=60, updates=12, tlas=2, refused=0, instance_misses=4, dispatches_dropped_not_ready=2\n\
+updates_without_source=5 copies_without_source=1 title_failed_allocations=2 not_ready_skips=7\n\
+readback #2: ok\n";
+        let f = rt::parse_mothercore_rt(clean, faulty).expect("faulty stats");
+        assert_eq!((f.rt_windows, f.rt_nonzero_windows), (4, 3));
+        assert_eq!((f.peak_refused, f.refused_bad), (2, 1));
+        assert_eq!((f.instance_misses_max, f.sum_instance_misses), (4, 7));
+        assert_eq!((f.dispatches_dropped_not_ready_max, f.sum_dispatches_dropped_not_ready), (2, 3));
+        assert_eq!(f.updates_without_source_max, 5);
+        assert_eq!(f.copies_without_source_max, 1);
+        assert_eq!(f.title_failed_allocations_max, 2);
+        assert_eq!(f.not_ready_skips_max, 7);
+        assert_eq!(f.readback_cfg_lines, 2);
+        assert!(!f.equivalence_all_zero);
+    }
+
+    #[test]
+    fn extract_crash_summary_orders_dedups_filters_advisor_and_caps() {
+        use crate::clean_room::crash::extract_crash_summary;
+        assert_eq!(extract_crash_summary(&["", "all good"]), None);
+
+        let log = "\
+[ADVISOR] default heap can cause 0x887A0005 in fake.dll\n\
+\u{1b}[31mDXGI_ERROR_DEVICE_HUNG\u{1b}[0m at 0x887A0006 in d3d12.dll (dxgi_error_device_hung)\n\
+secondary VK_ERROR_DEVICE_LOST inside game.exe and D3D12.DLL\n";
+        assert_eq!(
+            extract_crash_summary(&[log]).as_deref(),
+            Some("DXGI_ERROR_DEVICE_HUNG, 0x887A0006, d3d12.dll, VK_ERROR_DEVICE_LOST, game.exe")
+        );
+
+        let many: String = (0..20).map(|i| format!("mod{i}.dll ")).collect();
+        let capped = extract_crash_summary(&[&many]).unwrap();
+        assert_eq!(capped.split(", ").count(), 12);
+
+        let huge = format!("{}0xDEADBEEF", format!("{}.dll ", "a".repeat(120)).repeat(6));
+        let clipped = extract_crash_summary(&[&huge]).unwrap();
+        assert!(clipped.chars().count() <= 500);
+    }
 }
 
 fn live_capability_json(captured_at_unix_ms: u64, source: &str) -> String {
