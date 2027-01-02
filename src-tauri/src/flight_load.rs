@@ -14,7 +14,7 @@ use crate::background;
 pub(crate) const FILE: &str = "load.csv";
 pub(crate) const HEADER: &str = "qpc,unix_ms,pid,game_ws_mb,game_private_mb,system_commit_mb,free_ram_mb,gpu_util_pct,vram_used_mb,vram_total_mb,gpu_core_clock_mhz,gpu_mem_clock_mhz,board_power_w,gpu_temp_c,other_cpu_pct,other_gpu_pct";
 
-/// What the graphics card says. NVIDIA only: its driver brings the library that nvidia-smi uses too.
+/// What the graphics card says. Uses NVML on NVIDIA GPUs and falls back to DXGI + Windows PDH counters on AMD/Intel.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Gpu {
     util_pct: Option<u32>,
@@ -23,6 +23,104 @@ struct Gpu {
     memory_mhz: Option<u32>,
     power_w: Option<u32>,
     temp_c: Option<u32>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DxgiAdapterSummary {
+    dedicated_vram_mb: u64,
+    is_software: bool,
+    luid_high: i32,
+    luid_low: u32,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn select_dxgi_adapter(adapters: &[DxgiAdapterSummary]) -> Option<usize> {
+    adapters
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| !a.is_software)
+        .max_by_key(|(idx, a)| (a.dedicated_vram_mb, std::cmp::Reverse(*idx)))
+        .map(|(idx, _)| idx)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn format_luid_tag(high: i32, low: u32) -> String {
+    format!("luid_0x{:08x}_0x{:08x}", high as u32, low)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pdh_vram_used_mb(samples: &[(&str, f64)], preferred_luid: Option<&str>) -> Option<u64> {
+    let valid = |(_, v): &(&str, f64)| v.is_finite() && *v >= 0.0;
+    let preferred = preferred_luid.map(str::to_ascii_lowercase);
+    let pick = |filter_luid: bool| -> Option<f64> {
+        let mut best: Option<f64> = None;
+        for sample @ (name, value) in samples {
+            if !valid(sample) {
+                continue;
+            }
+            if filter_luid {
+                if let Some(ref luid) = preferred {
+                    if !name.to_ascii_lowercase().contains(luid.as_str()) {
+                        continue;
+                    }
+                }
+            }
+            best = Some(best.map_or(*value, |cur| cur.max(*value)));
+        }
+        best
+    };
+    let bytes = if preferred.is_some() {
+        pick(true).or_else(|| pick(false))?
+    } else {
+        pick(false)?
+    };
+    Some((bytes / (1024.0 * 1024.0)).round() as u64)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pdh_gpu_util_pct(samples: &[(&str, f64)], preferred_luid: Option<&str>) -> Option<u32> {
+    use std::collections::HashMap;
+    let preferred = preferred_luid.map(str::to_ascii_lowercase);
+    let parse_instance = |name: &str| -> Option<(String, String)> {
+        let lower = name.to_ascii_lowercase();
+        let rest = lower.strip_prefix("pid_")?;
+        let (_, after_luid) = rest.split_once("_luid_")?;
+        let (luid_phys, eng_part) = after_luid.split_once("_eng_")?;
+        let eng = eng_part.split('_').next().unwrap_or(eng_part);
+        Some((luid_phys.to_string(), eng.to_string()))
+    };
+    let collect = |filter_luid: bool| -> HashMap<(String, String), f64> {
+        let mut totals: HashMap<(String, String), f64> = HashMap::new();
+        for (name, value) in samples {
+            if !value.is_finite() || *value < 0.0 {
+                continue;
+            }
+            let Some((luid_phys, eng)) = parse_instance(name) else {
+                continue;
+            };
+            if filter_luid {
+                if let Some(ref luid) = preferred {
+                    let needle = luid.strip_prefix("luid_").unwrap_or(luid.as_str());
+                    if !luid_phys.starts_with(needle) {
+                        continue;
+                    }
+                }
+            }
+            *totals.entry((luid_phys, eng)).or_default() += *value;
+        }
+        totals
+    };
+    let totals = if preferred.is_some() {
+        let matched = collect(true);
+        if matched.is_empty() { collect(false) } else { matched }
+    } else {
+        collect(false)
+    };
+    totals
+        .into_values()
+        .reduce(f64::max)
+        .map(|pct| pct.clamp(0.0, 100.0).round() as u32)
 }
 
 pub(crate) struct Sampler {
@@ -41,14 +139,14 @@ impl Sampler {
         let sample = latest_vram.clone();
         let (stop, stopped) = mpsc::channel::<()>();
         let thread = thread::Builder::new().name("flight-load".into()).spawn(move || {
-            let card = sys::Card::open();
+            let mut card = sys::Card::open();
             let mut others = background::Watch::new();
             loop {
                 let processes = crate::memguard::process_snapshot();
                 if !processes.iter().any(|process| process.pid == root) { break; }
                 let game = below(&processes, root).into_iter()
                     .filter_map(|pid| sys::process_mb(pid).map(|(ws, private)| (pid, ws, private))).max_by_key(|(_, ws, _)| *ws);
-                let gpu = card.as_ref().map(sys::Card::read).unwrap_or_default();
+                let gpu = card.as_mut().map(sys::Card::read).unwrap_or_default();
                 if let Ok(mut used) = sample.lock() { *used = gpu.vram_mb.map(|(mb, _)| mb); }
                 let other = others.read();
                 if writeln!(file, "{}", row(game, sys::system_mb(), &gpu, &other)).is_err() { break; }
@@ -188,7 +286,7 @@ mod sys {
     struct Vram { version: u32, total: u64, reserved: u64, free: u64, used: u64 }
 
     /// NVIDIA's first card, as in the Activity Kit.
-    pub(super) struct Card {
+    pub(super) struct NvmlCard {
         device: Device,
         utilization: Option<unsafe extern "C" fn(Device, *mut Utilization) -> i32>,
         vram: Option<unsafe extern "C" fn(Device, *mut Vram) -> i32>,
@@ -204,8 +302,8 @@ mod sys {
         (!address.is_null()).then(|| std::mem::transmute_copy(&address))
     }
 
-    impl Card {
-        pub(super) fn open() -> Option<Self> {
+    impl NvmlCard {
+        fn open() -> Option<Self> {
             let name: Vec<u16> = "nvml.dll\0".encode_utf16().collect();
             // SAFETY: the types below are those of nvml.h. The library stays loaded, so its functions stay valid.
             unsafe {
@@ -228,7 +326,7 @@ mod sys {
             }
         }
 
-        pub(super) fn read(&self) -> Gpu {
+        fn read(&self) -> Gpu {
             let number = |ask: &dyn Fn(*mut u32) -> Option<i32>| {
                 let mut value = 0;
                 (ask(&mut value) == Some(0)).then_some(value)
@@ -249,9 +347,237 @@ mod sys {
         }
     }
 
-    impl Drop for Card {
+    impl Drop for NvmlCard {
         fn drop(&mut self) {
             if let Some(shutdown) = self.shutdown { unsafe { shutdown() }; }
+        }
+    }
+
+    const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+    const PDH_MORE_DATA: u32 = 0x8000_07D2;
+    const PDH_FMT_DOUBLE: u32 = 0x200;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const IID_IDXGI_FACTORY1: Guid = Guid {
+        data1: 0x770a_ae78,
+        data2: 0xf26f,
+        data3: 0x4dba,
+        data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+    };
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Luid {
+        low_part: u32,
+        high_part: i32,
+    }
+
+    #[repr(C)]
+    struct DxgiAdapterDesc1 {
+        description: [u16; 128],
+        vendor_id: u32,
+        device_id: u32,
+        sub_sys_id: u32,
+        revision: u32,
+        dedicated_video_memory: usize,
+        dedicated_system_memory: usize,
+        shared_system_memory: usize,
+        adapter_luid: Luid,
+        flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PdhItem {
+        name: *const u16,
+        status: u32,
+        value: f64,
+    }
+
+    #[link(name = "pdh")]
+    extern "system" {
+        fn PdhOpenQueryW(source: *const u16, user: usize, query: *mut *mut c_void) -> u32;
+        fn PdhAddEnglishCounterW(query: *mut c_void, path: *const u16, user: usize, counter: *mut *mut c_void) -> u32;
+        fn PdhCollectQueryData(query: *mut c_void) -> u32;
+        fn PdhGetFormattedCounterArrayW(counter: *mut c_void, format: u32, size: *mut u32, count: *mut u32, items: *mut PdhItem) -> u32;
+        fn PdhCloseQuery(query: *mut c_void) -> u32;
+    }
+
+    /// SAFETY: `obj` must be a valid COM interface pointer. Slot 2 is `IUnknown::Release`.
+    unsafe fn com_release(obj: *mut c_void) {
+        if obj.is_null() { return; }
+        let vtbl = *(obj as *const *const *const c_void);
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vtbl.add(2));
+        let _ = release(obj);
+    }
+
+    fn probe_primary_dxgi() -> Option<super::DxgiAdapterSummary> {
+        let name: Vec<u16> = "dxgi.dll\0".encode_utf16().collect();
+        // SAFETY: CreateDXGIFactory1 and vtable slots 2 (Release), 10 (GetDesc1), and 12 (EnumAdapters1) match Windows SDK dxgi.h.
+        unsafe {
+            let library = LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if library.is_null() { return None; }
+            let create: Option<unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> i32> = find(library, c"CreateDXGIFactory1");
+            let mut factory: *mut c_void = std::ptr::null_mut();
+            if create?(&IID_IDXGI_FACTORY1, &mut factory) < 0 || factory.is_null() {
+                return None;
+            }
+            let f_vtbl = *(factory as *const *const *const c_void);
+            let enum_adapters1: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 = std::mem::transmute(*f_vtbl.add(12));
+            let mut adapters = Vec::new();
+            let mut idx = 0u32;
+            loop {
+                let mut adapter: *mut c_void = std::ptr::null_mut();
+                if enum_adapters1(factory, idx, &mut adapter) < 0 || adapter.is_null() {
+                    break;
+                }
+                let a_vtbl = *(adapter as *const *const *const c_void);
+                let get_desc1: unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32 = std::mem::transmute(*a_vtbl.add(10));
+                let mut desc: DxgiAdapterDesc1 = std::mem::zeroed();
+                if get_desc1(adapter, &mut desc) >= 0 {
+                    let is_software = (desc.flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 || desc.vendor_id == 0x1414;
+                    adapters.push(super::DxgiAdapterSummary {
+                        dedicated_vram_mb: (desc.dedicated_video_memory as u64) / MB,
+                        is_software,
+                        luid_high: desc.adapter_luid.high_part,
+                        luid_low: desc.adapter_luid.low_part,
+                    });
+                }
+                com_release(adapter);
+                idx += 1;
+            }
+            com_release(factory);
+            let best = super::select_dxgi_adapter(&adapters)?;
+            Some(adapters[best])
+        }
+    }
+
+    pub(super) struct PdhDxgiCard {
+        vram_total_mb: u64,
+        luid_tag: String,
+        query: *mut c_void,
+        vram_counter: *mut c_void,
+        util_counter: *mut c_void,
+        engine_ready: bool,
+    }
+
+    impl PdhDxgiCard {
+        fn open() -> Option<Self> {
+            let primary = probe_primary_dxgi()?;
+            let vram_path: Vec<u16> = "\\GPU Adapter Memory(*)\\Dedicated Usage\0".encode_utf16().collect();
+            let util_path: Vec<u16> = "\\GPU Engine(*)\\Utilization Percentage\0".encode_utf16().collect();
+            let mut query: *mut c_void = std::ptr::null_mut();
+            let mut vram_counter: *mut c_void = std::ptr::null_mut();
+            let mut util_counter: *mut c_void = std::ptr::null_mut();
+            // SAFETY: PDH pointers are initialized on success and query is closed on Drop or failure.
+            unsafe {
+                if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 || query.is_null() {
+                    return None;
+                }
+                let ok_vram = PdhAddEnglishCounterW(query, vram_path.as_ptr(), 0, &mut vram_counter) == 0;
+                let ok_util = PdhAddEnglishCounterW(query, util_path.as_ptr(), 0, &mut util_counter) == 0;
+                if !ok_vram && !ok_util {
+                    PdhCloseQuery(query);
+                    return None;
+                }
+                Some(Self {
+                    vram_total_mb: primary.dedicated_vram_mb,
+                    luid_tag: super::format_luid_tag(primary.luid_high, primary.luid_low),
+                    query,
+                    vram_counter: if ok_vram { vram_counter } else { std::ptr::null_mut() },
+                    util_counter: if ok_util { util_counter } else { std::ptr::null_mut() },
+                    engine_ready: false,
+                })
+            }
+        }
+
+        fn read_array(counter: *mut c_void) -> Option<Vec<(String, f64)>> {
+            if counter.is_null() { return None; }
+            // SAFETY: counter belongs to an open PDH query; buffer lives while decoding UTF-16 names.
+            unsafe {
+                let (mut size, mut count) = (0u32, 0u32);
+                let mut room: Vec<PdhItem> = Vec::new();
+                for _ in 0..4 {
+                    let target = if room.is_empty() { std::ptr::null_mut() } else { room.as_mut_ptr() };
+                    match PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, target) {
+                        0 => {
+                            let out = room.iter().take(count as usize)
+                                .filter(|item| item.status <= 1 && !item.name.is_null())
+                                .map(|item| {
+                                    let len = (0..512).take_while(|at| *item.name.add(*at) != 0).count();
+                                    let name = String::from_utf16_lossy(std::slice::from_raw_parts(item.name, len));
+                                    (name, item.value)
+                                })
+                                .collect();
+                            return Some(out);
+                        }
+                        PDH_MORE_DATA => {
+                            let needed = (size as usize / std::mem::size_of::<PdhItem>()) + 1;
+                            room = vec![PdhItem { name: std::ptr::null(), status: 0, value: 0.0 }; needed];
+                        }
+                        _ => return None,
+                    }
+                }
+                None
+            }
+        }
+
+        fn read(&mut self) -> Gpu {
+            // SAFETY: `self.query` remains valid until Drop.
+            if unsafe { PdhCollectQueryData(self.query) } != 0 {
+                return Gpu::default();
+            }
+            let vram_used_mb = Self::read_array(self.vram_counter).and_then(|rows| {
+                let refs: Vec<(&str, f64)> = rows.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+                super::pdh_vram_used_mb(&refs, Some(&self.luid_tag))
+            });
+            let util_pct = if std::mem::replace(&mut self.engine_ready, true) {
+                Self::read_array(self.util_counter).and_then(|rows| {
+                    let refs: Vec<(&str, f64)> = rows.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+                    super::pdh_gpu_util_pct(&refs, Some(&self.luid_tag))
+                })
+            } else {
+                None
+            };
+            Gpu {
+                util_pct,
+                vram_mb: vram_used_mb.map(|used| (used, self.vram_total_mb)),
+                ..Gpu::default()
+            }
+        }
+    }
+
+    impl Drop for PdhDxgiCard {
+        fn drop(&mut self) {
+            if !self.query.is_null() {
+                // SAFETY: owned PDH query handle opened in `PdhDxgiCard::open`.
+                unsafe { PdhCloseQuery(self.query); }
+            }
+        }
+    }
+
+    pub(super) enum Card {
+        Nvml(NvmlCard),
+        PdhDxgi(PdhDxgiCard),
+    }
+
+    impl Card {
+        pub(super) fn open() -> Option<Self> {
+            NvmlCard::open().map(Self::Nvml).or_else(|| PdhDxgiCard::open().map(Self::PdhDxgi))
+        }
+
+        pub(super) fn read(&mut self) -> Gpu {
+            match self {
+                Self::Nvml(card) => card.read(),
+                Self::PdhDxgi(card) => card.read(),
+            }
         }
     }
 }
@@ -261,7 +587,7 @@ mod sys {
     pub(super) struct Card;
     impl Card {
         pub(super) fn open() -> Option<Self> { None }
-        pub(super) fn read(&self) -> super::Gpu { super::Gpu::default() }
+        pub(super) fn read(&mut self) -> super::Gpu { super::Gpu::default() }
     }
     pub(super) fn ticks() -> Option<i64> { None }
     pub(super) fn process_mb(_: u32) -> Option<(u64, u64)> { None }
@@ -316,5 +642,35 @@ mod tests {
     /// Prints the readings, to compare them with nvidia-smi: `cargo test the_card_says -- --ignored --nocapture`.
     #[test]
     #[ignore]
-    fn the_card_says() { println!("{:?}", sys::Card::open().map(|card| card.read())); }
+    fn the_card_says() { println!("{:?}", sys::Card::open().map(|mut card| card.read())); }
+
+    #[test]
+    fn dxgi_adapter_selection_and_pdh_parsers_handle_non_nvidia_gpus() {
+        let adapters = [
+            DxgiAdapterSummary { dedicated_vram_mb: 0, is_software: true, luid_high: 0, luid_low: 1 },
+            DxgiAdapterSummary { dedicated_vram_mb: 512, is_software: false, luid_high: 0, luid_low: 0x100 },
+            DxgiAdapterSummary { dedicated_vram_mb: 16304, is_software: false, luid_high: 0, luid_low: 0xc5e3 },
+        ];
+        assert_eq!(select_dxgi_adapter(&adapters), Some(2));
+        assert_eq!(format_luid_tag(0, 0xc5e3), "luid_0x00000000_0x0000c5e3");
+        assert_eq!(select_dxgi_adapter(&adapters[..1]), None);
+
+        let vram_rows = [
+            ("luid_0x00000000_0x00000100_phys_0", 256.0 * 1024.0 * 1024.0),
+            ("luid_0x00000000_0x0000C5E3_phys_0", 6144.0 * 1024.0 * 1024.0),
+            ("luid_0x00000000_0x0000C5E3_phys_1", f64::NAN),
+        ];
+        assert_eq!(pdh_vram_used_mb(&vram_rows, Some("luid_0x00000000_0x0000c5e3")), Some(6144));
+        assert_eq!(pdh_vram_used_mb(&vram_rows, Some("luid_0x00000000_0x00009999")), Some(6144));
+        assert_eq!(pdh_vram_used_mb(&[("bad", -1.0)], None), None);
+
+        let util_rows = [
+            ("pid_100_luid_0x00000000_0x0000C5E3_phys_0_eng_0_engtype_3D", 45.4),
+            ("pid_200_luid_0x00000000_0x0000C5E3_phys_0_eng_0_engtype_3D", 32.0),
+            ("pid_200_luid_0x00000000_0x0000C5E3_phys_0_eng_1_engtype_Copy", 12.0),
+            ("pid_300_luid_0x00000000_0x00000100_phys_0_eng_0_engtype_3D", 99.0),
+        ];
+        assert_eq!(pdh_gpu_util_pct(&util_rows, Some("luid_0x00000000_0x0000c5e3")), Some(77));
+        assert_eq!(pdh_gpu_util_pct(&[("pid_1_luid_0x00000000_0x0000C5E3_phys_0_eng_0_engtype_3D", 140.0)], None), Some(100));
+    }
 }
