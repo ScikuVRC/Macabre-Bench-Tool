@@ -398,7 +398,7 @@ def kit_flight():
     views = ((0.0, 0.0, -10.0), (10.0, 14.0, -14.0), (18.0, -10.0, -12.0), (25.0, -14.0, -10.0))
     samples, _ = roof_flight(name, CITY_LINE, CITY_ROOFS_M, 34.0, views)
     # The place where our own kit put the player for its flight along this line.
-    zone = Zone(name, {"x": -666.1, "y": -282.0, "z": 2.0}, 6.0, 1.0, 1.0)
+    zone = Zone(name, {"x": -666.1, "y": -282.0, "z": 2.0}, 2.0, 1.0, 1.0)
     return route(name, "12:00", "CLEAR", 60.0, samples), zone
 
 
@@ -406,7 +406,7 @@ def kit_weather():
     name = "kit-weather"
     views = ((0.0, -30.0, -12.0), (10.0, -45.0, -11.0), (20.0, -20.0, -13.0))
     samples, way = roof_flight(name, BEACH_LINE, BEACH_ROOFS_M, 36.0, views)
-    zone = Zone(name, {"x": 1930.0, "y": 330.0, "z": 3.0}, 6.0, 3.0, 1.5)
+    zone = Zone(name, {"x": 1930.0, "y": 330.0, "z": 3.0}, 2.0, 3.0, 1.5)
     zone.weather = [(5.0, "OVERCAST"), (10.0, "RAIN"), (15.0, "THUNDERSTORM"), (21.0, "FOG"), (26.0, "CLEAR")]
     # A whole day: 48 minutes at every second, from noon to nearly noon.
     clock = []
@@ -479,7 +479,7 @@ def kit_club():
         looks.append(turned(view, across, ramp(t, floor_t, floor_t + 4.0)))
     samples = samples_of(name, eyes, looks, 1.0)
 
-    zone = Zone(name, CLUB_PLACE, 10.0, 1.0, 3.0)
+    zone = Zone(name, CLUB_PLACE, 3.0, 1.0, 3.0)
     night = NIGHTLIFE + PARTY
     # A queue along the front, the other way from where the walk comes from.
     for i in range(8):
@@ -545,7 +545,7 @@ def kit_highway():
     # The player stands on the right edge of the last street, just before its shootout: explosions
     # may be 1000 m from there at most, and people act best near the player.
     stands = way.beside(metres(46.0), SIDE_M, 1.0)
-    zone = Zone(name, {"x": r2(stands[0]), "y": r2(stands[1]), "z": r2(stands[2])}, 6.0, 2.0, 1.0)
+    zone = Zone(name, {"x": r2(stands[0]), "y": r2(stands[1]), "z": r2(stands[2])}, 2.0, 2.0, 1.0)
     # Traffic that goes the camera's way and is overtaken, in the right lane.
     for i, at_t in enumerate((2.0, 8.5, 11.0, 17.0, 21.0, 31.5, 35.5, 42.0)):
         s = camera(at_t) + 140.0
@@ -628,7 +628,7 @@ def kit_plane_crash():
         looks.append(turned(walk, look(eye, plane), ramp(t, 16.5, 22.0) * (1.0 - ramp(t, 37.0, 44.0))))
     samples = samples_of(name, eyes, looks, 0.875)
 
-    zone = Zone(name, {"x": cx, "y": cy, "z": PLAZA_GROUND_Z}, 10.0, 3.0, 2.0)
+    zone = Zone(name, {"x": cx, "y": cy, "z": PLAZA_GROUND_Z}, 3.0, 3.0, 2.0)
     crowd = CUBANS + RESIDENTS + TOURISTS
     # On the plaza inside the walk, where people have been put into the game before.
     for i in range(16):
@@ -691,7 +691,7 @@ def kit_vice_walk():
     samples = samples_of(name, [(x, y, z) for (x, y, _), z in zip(eyes, heights)], looks, 1.0)
 
     behind = way.beside(first - 8.0, SIDE_M, 1.0)
-    zone = Zone(name, {"x": r2(behind[0]), "y": r2(behind[1]), "z": r2(behind[2])}, 10.0, 2.5, 3.0)
+    zone = Zone(name, {"x": r2(behind[0]), "y": r2(behind[1]), "z": r2(behind[2])}, 3.0, 2.5, 3.0)
     crowd = TOURISTS + RESIDENTS
     # Both sides of the first 90 m, then people ahead of the flight.
     for i in range(26):
@@ -742,7 +742,7 @@ def kit_finale():
     heights = even([e[2] for e in eyes], 8)
     samples = samples_of(name, [(x, y, z) for (x, y, _), z in zip(eyes, heights)], looks, 1.0)
 
-    zone = Zone(name, {"x": -552.0, "y": 735.0, "z": 2.75}, 10.0, 3.0, 3.0)
+    zone = Zone(name, {"x": -552.0, "y": 735.0, "z": 2.75}, 3.0, 3.0, 3.0)
     # Six waves of four against four, each ahead of the camera when it comes.
     fronts = []
     for wave in range(6):
